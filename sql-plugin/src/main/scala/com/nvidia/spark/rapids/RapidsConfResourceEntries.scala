@@ -77,7 +77,8 @@ private[rapids] trait RapidsConfResourceEntries {
       .createWithDefault("all")
 
   val OFF_HEAP_LIMIT_ENABLED = conf("spark.rapids.memory.host.offHeapLimit.enabled")
-      .doc("Should the off heap limit be enforced or not.")
+      .doc("Should the off heap limit be enforced or not. When this is not set explicitly it " +
+        "follows spark.rapids.ress.enabled: on with RESS, off without it.")
       .startupOnly()
       // This might change as a part of https://github.com/NVIDIA/spark-rapids/issues/8878
       .internal()

@@ -97,4 +97,41 @@ public final class RessCompressor {
             }
         }
     }
+
+    public RessCodec codec() {
+        return codec;
+    }
+
+    // ---- Handoff block header ----
+
+    /** Wire algo byte of the 17-byte block header read by the handoff reader. */
+    public static final byte ALGO_NONE = 0;
+    public static final byte ALGO_LZ4  = 1;
+    public static final byte ALGO_ZSTD = 2;
+
+    /** Header algo byte for a {@link RessCodec#name()}. */
+    public static byte algoOf(String codecName) {
+        switch (codecName) {
+            case "none": return ALGO_NONE;
+            case "lz4":  return ALGO_LZ4;
+            case "zstd": return ALGO_ZSTD;
+            default: throw new IllegalArgumentException("Unsupported codec: " + codecName);
+        }
+    }
+
+    /** 17-byte per-block header for the handoff reader, big-endian:
+     *  [algo:1B][rawLen:8B][compLen:8B]. compLen is the payload length on the wire. */
+    public static byte[] buildHeaderBytes(byte algo, long rawLen, long compLen) {
+        byte[] h = new byte[17];
+        h[0] = algo;
+        for (int j = 0; j < 8; j++) {
+            h[1 + j] = (byte) (rawLen >>> (56 - 8 * j));
+            h[9 + j] = (byte) (compLen >>> (56 - 8 * j));
+        }
+        return h;
+    }
+
+    public static int headerSize() {
+        return 17;
+    }
 }

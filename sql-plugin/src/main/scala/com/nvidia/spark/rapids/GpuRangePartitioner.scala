@@ -241,15 +241,16 @@ case class GpuRangePartitioner(
   }
 
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
+    val isLast = GpuColumnVector.isTaggedAsFinalBatch(batch)
     if (rangeBounds.nonEmpty) {
       val (parts, partitionColumns) = computeBoundsAndCloseWithRetry(batch)
       sliceInternalGpuOrCpuAndClose(partitionColumns.head.getRowCount.toInt,
-        parts, partitionColumns)
+        parts, partitionColumns, isLast)
     } else {
       // Nothing needs to be sliced but a contiguous table is needed for GPU shuffle which
       // slice will produce.
       sliceInternalGpuOrCpuAndClose(batch.numRows, Array(0),
-        GpuColumnVector.extractColumns(batch))
+        GpuColumnVector.extractColumns(batch), isLast)
     }
   }
 }

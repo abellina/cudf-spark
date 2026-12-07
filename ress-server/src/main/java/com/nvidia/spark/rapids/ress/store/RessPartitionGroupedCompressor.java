@@ -139,6 +139,16 @@ public final class RessPartitionGroupedCompressor {
         }
     }
 
+    /** Groups running on a compressor thread now. */
+    public int compressInFlight() {
+        return compressPool.getActiveCount();
+    }
+
+    /** Groups waiting for a compressor thread. */
+    public int compressQueued() {
+        return compressPool.getQueue().size();
+    }
+
     /** Cancel the queued groups and shut the pool down. Groups already running finish. */
     public void close() {
         List<Runnable> unstarted = new ArrayList<>();

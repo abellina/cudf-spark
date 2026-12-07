@@ -22,7 +22,7 @@ import java.nio.ByteBuffer
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
-import ai.rapids.cudf.{Cuda, HostColumnVector, HostMemoryBuffer, JCudfSerialization}
+import ai.rapids.cudf.{Cuda, DeviceMemoryBuffer, HostColumnVector, HostMemoryBuffer, JCudfSerialization}
 import ai.rapids.cudf.JCudfSerialization.SerializedTableHeader
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.KudoSerializedTableColumn.SER_CHECK_SCHEMA
@@ -707,6 +707,79 @@ object KudoSerializedTableColumn {
     java.lang.Boolean.getBoolean("ai.rapids.kudo.debug.ser.checkSchema")
 }
 
+/**
+ * Producer-side carrier for a multi-partition GPU-Kudo-serialized output.
+ *
+ * Whereas [[KudoSerializedTableColumn]] wraps a *host*-resident *single-partition*
+ * kudo table on the read side, this carrier sits on the *write* side and holds the
+ * GPU-resident concatenation of N per-partition kudo tables produced in one call to
+ * `KudoGpuSerializer.splitAndSerializeToDevice`.
+ *
+ * State carried:
+ *   - `data`: the concatenated kudo bytes for all `numPartitions` partitions, on device.
+ *   - `offsets`: per-partition byte offsets within `data` (`numPartitions + 1` entries:
+ *     `[start_p0, start_p1, ..., start_p(N-1), totalBytes]`), on device. The consumer
+ *     (RESS writer) D2Hs this when it needs host-side partition byte boundaries.
+ *   - `hasRows`: per-partition row presence mask (length `numPartitions`). Cheap to
+ *     compute on the producer side from the input partition indexes; threading it
+ *     through saves the writer from re-deriving (item #9 may eventually drop this).
+ *   - `isFinalBatch`: was this batch tagged final by upstream?
+ *   - `numRows`: total row count across all partitions in this batch.
+ *   - `numPartitions`: shuffle partition count.
+ *
+ * Lifetime: this column owns both `data` and `offsets`; `close()` releases them.
+ * The single-column `ColumnarBatch` produced by [[GpuKudoSerializedPartitionedColumn.from]]
+ * gets emitted by `GpuPartitioning.sliceInternalForRess` and consumed by the RESS-side
+ * threaded writer.
+ */
+class GpuKudoSerializedPartitionedColumn(
+    val data: DeviceMemoryBuffer,
+    val offsets: DeviceMemoryBuffer,
+    val hasRows: Array[Boolean],
+    val isFinalBatch: Boolean,
+    val numRows: Int,
+    val numPartitions: Int)
+    extends GpuColumnVectorBase(NullType) with SizeProvider {
+
+  override def close(): Unit = {
+    if (data != null) {
+      data.close()
+    }
+    if (offsets != null) {
+      offsets.close()
+    }
+  }
+
+  override def hasNull: Boolean = throw new IllegalStateException("should not be called")
+
+  override def numNulls(): Int = throw new IllegalStateException("should not be called")
+
+  override def sizeInBytes: Long = if (data == null) {
+    0L
+  } else {
+    data.getLength
+  }
+}
+
+object GpuKudoSerializedPartitionedColumn {
+  /**
+   * Build a single-column [[ColumnarBatch]] wrapping the given producer-side state.
+   * The returned batch is the unit consumed by the RESS-side threaded writer; its
+   * `numRows` carries the total row count of the input batch.
+   */
+  def from(
+      data: DeviceMemoryBuffer,
+      offsets: DeviceMemoryBuffer,
+      hasRows: Array[Boolean],
+      isFinalBatch: Boolean,
+      numRows: Int,
+      numPartitions: Int): ColumnarBatch = {
+    val column = new GpuKudoSerializedPartitionedColumn(
+      data, offsets, hasRows, isFinalBatch, numRows, numPartitions)
+    new ColumnarBatch(Array(column), numRows)
+  }
+}
+
 class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
   extends BaseSerializedTableIterator {
   private[this] var nextHeader: Option[KudoTableHeader] = None
@@ -773,7 +846,6 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
       val header = nextHeader.get
       nextHeader = None
       if (header.getNumColumns > 0) {
-
         // When allocation fails, will roll back to the beginning of this withRetryNoSplit,
         // with previous batches saved in HostCoalesceIteratorBase.serializedTables.
         // The previous batches should be able to be spilled by itself.

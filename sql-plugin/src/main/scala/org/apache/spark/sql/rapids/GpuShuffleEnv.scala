@@ -252,6 +252,25 @@ object GpuShuffleEnv extends Logging {
     }
   }
 
+  /**
+   * Start this executor's RESS client (and, in local mode, the in-process RESS service) now,
+   * at executor init. It is otherwise created on the first shuffle write, so its startup --
+   * pageable and pinned pool allocation -- runs inside the first query with every task of
+   * that stage waiting on it (NDS q96: ~2 s).
+   */
+  def startRessIfEnabled(conf: RapidsConf): Unit = {
+    if (conf.ressEnabled) {
+      val realImpl = SparkEnv.get.shuffleManager match {
+        case proxy: ProxyRapidsShuffleInternalManagerBase => proxy.getRealImpl
+        case other => other
+      }
+      realImpl match {
+        case m: RapidsShuffleInternalManagerBase => m.maybeRessClient
+        case _ =>
+      }
+    }
+  }
+
   def isRapidsShuffleAvailable(conf: RapidsConf): Boolean = {
     // the driver has `mgr` defined when this is checked
     val sparkEnv = SparkEnv.get

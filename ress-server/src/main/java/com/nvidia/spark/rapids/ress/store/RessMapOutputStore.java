@@ -23,6 +23,7 @@ import com.nvidia.spark.rapids.ress.metrics.RessLife;
 import java.io.Closeable;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -238,8 +239,22 @@ public class RessMapOutputStore implements Closeable {
 
     // ---- Gauges ----
 
+    /** Per-shuffle residency sorted by shuffleId: long[3] {compressedMemBytes, diskBytes,
+     *  batchCount}. A block on disk and still in memory counts in both columns. */
+    public TreeMap<Integer, long[]> snapshotPerShuffleBytes() {
+        TreeMap<Integer, long[]> out = new TreeMap<>();
+        for (MapOutput map : mapOutputs.values()) {
+            map.addTierBytes(out.computeIfAbsent(map.shuffleId(), k -> new long[3]));
+        }
+        return out;
+    }
+
     public long getPageableCompressedLiveBytes() {
         return blockCache.allocatedBytes();
+    }
+
+    public long getPageableCompressedPeakBytes() {
+        return blockCache.peakBytes();
     }
 
     /** The block cache's limit: maxCompressedCachedMB, or the pool's size if smaller. */

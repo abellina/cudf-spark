@@ -24,6 +24,9 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, At
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, ListBuffer}
+import scala.util.control.NonFatal
+
+import ai.rapids.cudf.Cuda
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -32,6 +35,8 @@ import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.jni.kudo.OpenByteArrayOutputStream
+import com.nvidia.spark.rapids.ress.{RessBlockHandler, RessClient, RessShuffleService}
+import com.nvidia.spark.rapids.ress.store.RessFileManager
 import com.nvidia.spark.rapids.shuffle.{CatalogShuffleRequestHandler, RapidsShuffleServer, RapidsShuffleTransport}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 
@@ -44,7 +49,7 @@ import org.apache.spark.serializer.SerializerManager
 import org.apache.spark.shuffle.{ShuffleWriter, _}
 import org.apache.spark.shuffle.api._
 import org.apache.spark.shuffle.sort.SortShuffleManager
-import org.apache.spark.shuffle.sort.io.{RapidsLocalDiskShuffleDataIO, RapidsLocalDiskShuffleMapOutputWriter}
+import org.apache.spark.shuffle.sort.io.{RapidsLocalDiskShuffleDataIO, RapidsLocalDiskShuffleMapOutputWriter, RessShuffleExecutorComponents}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.{METRIC_DATA_READ_SIZE, METRIC_DATA_SIZE, METRIC_SHUFFLE_DESERIALIZATION_TIME, METRIC_SHUFFLE_READ_TIME, METRIC_THREADED_READER_DESER_WAIT_TIME, METRIC_THREADED_READER_IO_WAIT_TIME, METRIC_THREADED_READER_LIMITER_ACQUIRE_COUNT, METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT, METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT, METRIC_THREADED_WRITER_INPUT_FETCH_TIME, METRIC_THREADED_WRITER_LIMITER_WAIT_TIME, METRIC_THREADED_WRITER_SERIALIZATION_WAIT_TIME}
 import org.apache.spark.sql.rapids.shims.{GpuShuffleBlockResolver, RapidsShuffleThreadedReader, RapidsShuffleThreadedWriter}
@@ -303,7 +308,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     handle.metrics.get(METRIC_THREADED_WRITER_SERIALIZATION_WAIT_TIME)
   private val inputFetchTimeMetric =
     handle.metrics.get(METRIC_THREADED_WRITER_INPUT_FETCH_TIME)
-
   private var shuffleWriteRange: NvtxId = NvtxRegistry.THREADED_WRITER_WRITE.push()
 
   private val activeBatchesLock = new Object
@@ -1859,6 +1863,37 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   extends ShuffleManager with RapidsShuffleHeartbeatHandler with Logging
   with RapidsShuffleReaderShim with ProxyShuffleReaderDelegate {
 
+  // Report the transport settings Spark actually resolved, on the executor, in EVERY arm.
+  //
+  // RESS emits the same line, but only when its service starts -- i.e. never when
+  // spark.rapids.ress.enabled=false. That blind spot is exactly where a real confound lived: the
+  // RESS-off arm ran Spark's defaults (NIO, OS-default socket buffers, one connection per peer)
+  // while the RESS-on arm ran EPOLL / 4 MiB / 32, and nothing in any log said so. Every
+  // RESS-vs-baseline comparison before 2026-08-26 carried that difference silently.
+  //
+  // Read off a TransportConf built from THIS executor's SparkConf, so it states what Spark
+  // resolved rather than what anyone intended -- including values that came from Spark's own
+  // defaults and appear in no configuration file.
+  if (!isDriver) {
+    try {
+      val tc = new org.apache.spark.network.util.TransportConf(
+        "shuffle", new org.apache.spark.network.util.ConfigProvider {
+          override def get(name: String): String = conf.get(name)
+          override def get(name: String, default: String): String = conf.get(name, default)
+          override def getAll: java.lang.Iterable[java.util.Map.Entry[String, String]] = {
+            val m = new java.util.HashMap[String, String]()
+            conf.getAll.foreach { case (k, v) => m.put(k, v) }
+            m.entrySet()
+          }
+        })
+      logInfo(s"[RESS_TRANSPORT] mode=${tc.ioMode()} connsPerPeer=${tc.numConnectionsPerPeer()} " +
+        s"clientThreads=${tc.clientThreads()} serverThreads=${tc.serverThreads()} " +
+        s"recvBuf=${tc.receiveBuf()} sendBuf=${tc.sendBuf()}")
+    } catch {
+      case t: Throwable => logWarning(s"[RESS_TRANSPORT] unavailable: $t")
+    }
+  }
+
   def getServerId: BlockManagerId = server.fold(blockManager.blockManagerId)(_.getId)
 
   override def addPeer(peer: BlockManagerId): Unit = {
@@ -1956,6 +1991,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   // Used to prevent stopping multiple times RAPIDS Shuffle Manager internals.
   // see the `stop` method
   private var stopped: Boolean = false
+  private var localRessService: Option[RessShuffleService] = None
 
   // Code that expects the shuffle catalog to be initialized gets it this way,
   // with error checking in case we are in a bad state.
@@ -2009,7 +2045,11 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   }
 
   private[this] lazy val server: Option[RapidsShuffleServer] = {
-    if (rapidsConf.isGPUShuffle && !isDriver) {
+    // transport is None in RESS mode (no UCX). Guard transport.isDefined so this
+    // lazy val returns None instead of throwing NoSuchElementException(None.get)
+    // on transport.get when first accessed at stop() -- that exception used to
+    // abort the executor shutdown chain before the RESS /mnt/ress scratch wipe.
+    if (rapidsConf.isGPUShuffle && !isDriver && transport.isDefined) {
       val catalog = getCatalogOrThrow
       val requestHandler = new CatalogShuffleRequestHandler(catalog)
       val server = transport.get.makeServer(requestHandler)
@@ -2038,33 +2078,237 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
     }
   }
 
-  lazy val execComponents: Option[ShuffleExecutorComponents] = {
-    // Check if user configured a different ShuffleDataIO plugin
-    val configuredPlugin = conf.get("spark.shuffle.sort.io.plugin.class", "")
-    val rapidsPlugin = "org.apache.spark.shuffle.sort.io.RapidsLocalDiskShuffleDataIO"
+  private val ressPageablePoolBytesKey = "spark.rapids.ress.pageablePoolBytes"
+  private val minRessPageablePoolBytes = 1L << 30
+  private val minRessPageablePoolHeadroomBytes = 1L << 30
+  private val maxRessPageablePoolHeadroomBytes = 8L << 30
 
-    if (configuredPlugin.nonEmpty && !configuredPlugin.endsWith("RapidsLocalDiskShuffleDataIO")) {
-      throw new IllegalArgumentException(
-        s"RapidsShuffleManager requires 'spark.shuffle.sort.io.plugin.class' to be " +
-          s"'$rapidsPlugin' or unset, but found '$configuredPlugin'. " +
-          s"Please update your configuration.")
+  private def defaultRessPageablePoolHeadroomBytes(nonPinnedLimit: Long): Long = {
+    math.min(maxRessPageablePoolHeadroomBytes,
+      math.max(minRessPageablePoolHeadroomBytes, nonPinnedLimit / 4))
+  }
+
+  private def configuredRessPageablePoolHeadroomBytes(nonPinnedLimit: Long): Long = {
+    rapidsConf.get(RapidsConf.RESS_PAGEABLE_POOL_HEADROOM_BYTES)
+      .getOrElse(defaultRessPageablePoolHeadroomBytes(nonPinnedLimit))
+  }
+
+  private def deviceCountForRessSizing: Int = {
+    try {
+      math.max(1, Cuda.getDeviceCount)
+    } catch {
+      case NonFatal(e) =>
+        logWarning("[RESS_LOCAL] could not query CUDA device count for pageable pool sizing; " +
+          "assuming one device", e)
+        1
+    }
+  }
+
+  private def configureLocalRessPageablePool(
+      serviceConf: java.util.HashMap[String, String]): Unit = {
+    val requested = rapidsConf.get(RapidsConf.RESS_PAGEABLE_POOL_BYTES)
+
+    val capped = if (rapidsConf.offHeapLimitEnabled) {
+      val (_, nonPinnedLimit) = GpuDeviceManager.getPinnedPoolAndOffHeapLimits(
+        rapidsConf, conf, deviceCountForRessSizing)
+      if (nonPinnedLimit > 0) {
+        val headroom = configuredRessPageablePoolHeadroomBytes(nonPinnedLimit)
+        val minPool = math.min(minRessPageablePoolBytes, nonPinnedLimit)
+        val cap = math.max(minPool, nonPinnedLimit - headroom)
+        val chosen = requested.map(math.min(_, cap)).getOrElse(cap)
+        val message = s"[RESS_LOCAL] pageable pool sizing requestedBytes=" +
+          s"${requested.map(_.toString).getOrElse("unset")} chosenMiB=${chosen >> 20} " +
+          s"capMiB=${cap >> 20} nonPinnedLimitMiB=${nonPinnedLimit >> 20} " +
+          s"headroomMiB=${headroom >> 20}"
+        if (requested.exists(_ > cap)) {
+          logWarning(message)
+        } else {
+          logInfo(message)
+        }
+        Some(chosen)
+      } else {
+        requested
+      }
+    } else {
+      requested
     }
 
-    val rapidsDataIO = new RapidsLocalDiskShuffleDataIO(conf)
-    val executorComponents = rapidsDataIO.executor()
+    capped.foreach { bytes =>
+      val mebibytes = math.max(1L, (bytes + ((1L << 20) - 1L)) >> 20)
+      serviceConf.put(ressPageablePoolBytesKey, bytes.toString)
+      System.setProperty("ress.maxCompressedCachedMB", mebibytes.toString)
+    }
+  }
 
-    val extraConfigs = conf.getAllWithPrefix(ShuffleDataIOUtils.SHUFFLE_SPARK_CONF_PREFIX).toMap
-    executorComponents.initializeExecutor(
-      conf.getAppId,
-      SparkEnv.get.executorId,
-      extraConfigs.asJava)
-    Some(executorComponents)
+  private def startLocalRessServiceIfNeeded(): Option[RessShuffleService] = synchronized {
+    if (isDriver || !rapidsConf.ressEnabled || !rapidsConf.ressLocalModeEnabled) {
+      None
+    } else {
+      localRessService match {
+        case Some(service) => Some(service)
+        case None =>
+          val serviceConf = new java.util.HashMap[String, String]()
+          conf.getAll.foreach { case (k, v) =>
+            serviceConf.put(k, v)
+            if (k.startsWith("spark.rapids.ress.") && System.getProperty(k) == null) {
+              System.setProperty(k, v)
+            }
+          }
+          // Honor the user-supplied spark.rapids.ress.diskSink.disabled (copied
+          // in via conf.getAll above); only default it when unset. Previously
+          // this unconditionally forced "true", which defeated the disk sink in
+          // local in-process mode: a large shuffle then exhausts both the pinned
+          // (ingest) and pageable (compress) host pools with no spill path, the
+          // drain pipeline never starts (no ress-drain threads, LRU stays empty),
+          // and map tasks deadlock in commitViaIpc waiting on an ack that can't
+          // complete. Respecting the conf lets disk draining relieve the pools.
+          serviceConf.putIfAbsent("spark.rapids.ress.diskSink.disabled", "true")
+          val diskSinkDisabled = serviceConf.get("spark.rapids.ress.diskSink.disabled")
+          serviceConf.put("ress.diskSink.disabled", diskSinkDisabled)
+          System.setProperty("ress.diskSink.disabled", diskSinkDisabled)
+          System.setProperty("spark.rapids.ress.diskSink.disabled", diskSinkDisabled)
+
+          configureLocalRessPageablePool(serviceConf)
+
+          // The pageable pool belongs to the executor's process, not to the local RESS.
+          val service = new RessShuffleService()
+          service.start(serviceConf, rapidsConf.ressLocalModePort, false)
+          // RESS files are placed by this executor's DiskBlockManager.getFile, which creates
+          // its sub-directories under its own lock; RESS creates no directory.
+          val dbm = SparkEnv.get.blockManager.diskBlockManager
+          service.registerExecutorFileResolver(conf.getAppId, SparkEnv.get.executorId,
+            new RessFileManager.FileResolver {
+              override def getFile(filename: String): java.io.File = dbm.getFile(filename)
+            })
+          logInfo(s"[RESS_LOCAL] registered DiskBlockManager file resolver for " +
+            s"app=${conf.getAppId} exec=${SparkEnv.get.executorId}: " +
+            s"${dbm.localDirsString.mkString(",")}")
+          localRessService = Some(service)
+          // Spec 010 US4 (T043): RESS counters to Spark's MetricsSystem (JMX, CSV, ... sinks).
+          try {
+            SparkEnv.get.metricsSystem.registerSource(new RessMetricsSource)
+            logInfo("[RESS_LOCAL] registered metrics source RESS")
+          } catch {
+            case scala.util.control.NonFatal(t) =>
+              logWarning("[RESS_LOCAL] metrics source registration FAILED, RESS counters are " +
+                "not exported to Spark metrics sinks", t)
+          }
+          logInfo(s"[RESS_LOCAL] started executor-local RESS " +
+            s"servicePort=${service.getPort} " +
+            s"advertiseHost=${SparkEnv.get.blockManager.blockManagerId.host} " +
+            s"advertisePort=${service.getPort}")
+          Some(service)
+      }
+    }
+  }
+
+  lazy val maybeRessClient: Option[RessClient] = {
+    if (rapidsConf.ressEnabled) {
+      val localService = startLocalRessServiceIfNeeded()
+      val confMap = conf.getAll.toMap.asJava
+      localService match {
+        case Some(service) =>
+          val handler = service.getActiveHandler match {
+            case h: RessBlockHandler => h
+            case other =>
+              throw new IllegalStateException(
+                s"[RESS_LOCAL] expected RessBlockHandler, got ${other.getClass.getName}")
+          }
+          logInfo(s"[RESS_LOCAL] using direct in-process RESS client " +
+            s"servicePort=${service.getPort}")
+          Some(new RessClient(handler, conf.getAppId, SparkEnv.get.executorId, confMap))
+        case None =>
+          val host = rapidsConf.ressHost.getOrElse(
+            throw new IllegalArgumentException(
+              "spark.rapids.ress.enabled=true but spark.rapids.ress.host is not set " +
+                "and spark.rapids.ress.localMode.enabled=false"))
+          val port = rapidsConf.ressPort
+          createRessSubDirs()
+          logInfo(s"[RESS] initializing handoff client -> $host:$port")
+          val client = new RessClient(
+            host, port, conf.getAppId, SparkEnv.get.executorId, confMap)
+          Some(client)
+      }
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Create every DiskBlockManager sub-directory, group-writable, before RESS can write into it.
+   *
+   * The NodeManager RESS server writes this executor's .cdata files into the paths
+   * DiskBlockManager.getFile would use, but it runs as a different user than the executor and
+   * cannot create sub-directories inside the executor's blockmgr-* dirs. Spark only creates a
+   * sub-directory when the executor itself writes a file into it, which it does not do for
+   * RESS shuffle output.
+   */
+  private def createRessSubDirs(): Unit = {
+    val dbm = SparkEnv.get.blockManager.diskBlockManager
+    dbm.localDirs.foreach { localDir =>
+      (0 until dbm.subDirsPerLocalDir).foreach { i =>
+        dbm.createDirWithPermission770(new java.io.File(localDir, "%02x".format(i)))
+      }
+    }
+    logInfo(s"[RESS] created ${dbm.subDirsPerLocalDir} sub-directories (770) in each of " +
+      s"${dbm.localDirsString.mkString(",")}")
+  }
+
+  lazy val ressBlockManagerId: Option[BlockManagerId] = maybeRessClient.map { _ =>
+    // The host on the BlockManagerId is what reducers use to fetch from RESS.
+    // By default we use the executor BlockManager host, which preserves the
+    // YARN aux-service and host-networked daemon behavior. Kubernetes Service
+    // deployments can override this with spark.rapids.ress.advertiseHost.
+    val host = localRessService match {
+      case Some(_) => SparkEnv.get.blockManager.blockManagerId.host
+      case None => rapidsConf.ressAdvertiseHost.getOrElse(
+        SparkEnv.get.blockManager.blockManagerId.host)
+    }
+    val port = localRessService.map(_.getPort).getOrElse(rapidsConf.ressPort)
+    BlockManagerId("ress-service", host, port)
+  }
+
+  lazy val execComponents: Option[ShuffleExecutorComponents] = {
+    // RESS mode: route map output to RESS instead of local disk.
+    maybeRessClient match {
+      case Some(ressClient) =>
+        logInfo(s"[RESS] using RessShuffleExecutorComponents")
+        val ipcSocketDir = sys.env.get("RESS_IPC_SOCKET_DIR")
+          .map(_.trim)
+          .filter(_.nonEmpty)
+          .getOrElse(rapidsConf.ressIpcSocketDir)
+        Some(new RessShuffleExecutorComponents(ressClient, ipcSocketDir))
+      case None =>
+        // Local-disk mode: check if user configured a different ShuffleDataIO plugin.
+        val configuredPlugin = conf.get("spark.shuffle.sort.io.plugin.class", "")
+        val rapidsPlugin = "org.apache.spark.shuffle.sort.io.RapidsLocalDiskShuffleDataIO"
+
+        if (configuredPlugin.nonEmpty &&
+            !configuredPlugin.endsWith("RapidsLocalDiskShuffleDataIO")) {
+          throw new IllegalArgumentException(
+            s"RapidsShuffleManager requires 'spark.shuffle.sort.io.plugin.class' to be " +
+              s"'$rapidsPlugin' or unset, but found '$configuredPlugin'. " +
+              s"Please update your configuration.")
+        }
+
+        val rapidsDataIO = new RapidsLocalDiskShuffleDataIO(conf)
+        val executorComponents = rapidsDataIO.executor()
+
+        val extraConfigs = conf.getAllWithPrefix(ShuffleDataIOUtils.SHUFFLE_SPARK_CONF_PREFIX).toMap
+        executorComponents.initializeExecutor(
+          conf.getAppId,
+          SparkEnv.get.executorId,
+          extraConfigs.asJava)
+        Some(executorComponents)
+    }
   }
 
   /**
    * A mapping from shuffle ids to the task ids of mappers producing output for those shuffles.
    */
   protected val taskIdMapsForShuffle = new ConcurrentHashMap[Int, OpenHashSet[Long]]()
+
+  def getRegisteredShuffleIds(): Seq[Int] = taskIdMapsForShuffle.keySet().asScala.toSeq
 
   private def trackMapTaskForCleanup(shuffleId: Int, mapId: Long): Unit = {
     // this uses OpenHashSet as it is copied from Spark
@@ -2096,6 +2340,27 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
           gpu.dependency.metrics)
       case handle: BaseShuffleHandle[_, _, _] =>
         handle.dependency match {
+          case gpuDep: GpuShuffleDependency[_, _, _] if rapidsConf.ressEnabled =>
+            // RESS path is independent of the multithreaded shuffle mode. It does not
+            // use the multithreaded writer pool or the ShuffleBufferCatalog — RESS
+            // writes go to the RESS server via the ress client. Per-mapId tracking
+            // IS still required so unregisterShuffle can tell the RESS server which
+            // map outputs to delete.
+            trackMapTaskForCleanup(handle.shuffleId, context.taskAttemptId())
+            val handleWithMetrics = new ShuffleHandleWithMetrics(
+              handle.shuffleId,
+              gpuDep.metrics,
+              gpuDep.asInstanceOf[GpuShuffleDependency[K, V, V]])
+            new org.apache.spark.sql.rapids.shims.RessShuffleWriter[K, V](
+              handleWithMetrics,
+              mapId,
+              new ThreadSafeShuffleWriteMetricsReporter(metricsReporter),
+              execComponents.get,
+              ressBlockManagerId.getOrElse {
+                throw new IllegalStateException(
+                  "[RESS] ressBlockManagerId is None but rapidsConf.ressEnabled=true; " +
+                    "ressPushClient must be configured for RESS shuffle to work.")
+              })
           case gpuDep: GpuShuffleDependency[_, _, _]
             if gpuDep.useMultiThreadedShuffle &&
               !gpuDep.checksumFallback &&
@@ -2155,10 +2420,15 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
             + s"dependency ${gpuHandle.dependency.keyOrdering.get}, this is not supported.")
         }
 
+        val mapTrackerStartNs = System.nanoTime()
         val blocksByAddress = NvtxRegistry.GET_MAP_SIZES_BY_EXEC_ID {
           SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(gpuHandle.shuffleId,
             startMapIndex, endMapIndex, startPartition, endPartition)
         }
+        val mapTrackerMs = (System.nanoTime() - mapTrackerStartNs) / 1000000L
+        logDebug(s"[RESS] map-output-tracker shuffle=${gpuHandle.shuffleId} " +
+          s"parts=$startPartition-$endPartition maps=$startMapIndex-$endMapIndex " +
+          s"ms=$mapTrackerMs addrs=${blocksByAddress.size}")
 
         new RapidsCachingReader(rapidsConf, localBlockManagerId,
           blocksByAddress,
@@ -2167,6 +2437,61 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
           transport,
           getCatalogOrThrow,
           gpuHandle.dependency.sparkTypes)
+      case other: ShuffleHandle if rapidsConf.ressEnabled =>
+        // RESS reader is independent of the multithreaded shuffle mode. It still uses
+        // the multithreaded reader pool internally for parallel deserialize, so the
+        // reader thread count must be > 0.
+        val baseHandle = other.asInstanceOf[BaseShuffleHandle[K, C, C]]
+        baseHandle.dependency match {
+          case gpuDep: GpuShuffleDependency[K, C, C] =>
+            val canUseBatchFetch =
+              SortShuffleManager.canUseBatchFetch(startPartition, endPartition, context)
+            val shuffleHandleWithMetrics = new ShuffleHandleWithMetrics(
+              baseHandle.shuffleId, gpuDep.metrics, gpuDep)
+            RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(
+              rapidsConf.shuffleMultiThreadedWriterThreads,
+              rapidsConf.shuffleMultiThreadedReaderThreads)
+            if (rapidsConf.ressReaderDefaultApi) {
+              // Classic block-fetch reader: fetch raw compressed blocks from the ress-service via
+              // Spark's ShuffleBlockFetcherIterator (ress-service BlockManagerIds come from the
+              // MapOutputTracker; the server serves them via handleFetchShuffleBlocks the same for
+              // local and remote), then decompress + kudo-decode on the GPU. This is the SAME
+              // reader the regular multithreaded GPU shuffle uses -- no RESS-specific reader. The
+              // map output just lives in the ress-service instead of local disk.
+              new RapidsShuffleThreadedReader(
+                startMapIndex,
+                endMapIndex,
+                startPartition,
+                endPartition,
+                shuffleHandleWithMetrics,
+                context,
+                metrics,
+                rapidsConf.shuffleMultiThreadedMaxBytesInFlight,
+                canUseBatchFetch = canUseBatchFetch,
+                numReaderThreads = rapidsConf.shuffleMultiThreadedReaderThreads)
+            } else {
+              if (!rapidsConf.ressHandoffEnabled) {
+                throw new IllegalStateException(
+                  "RESS shuffle reader requires spark.rapids.ress.handoff.enabled=true (or " +
+                    "spark.rapids.ress.reader.defaultApi=true for the classic block-fetch reader)")
+              }
+              new org.apache.spark.sql.rapids.shims.RessShuffleReader(
+                startMapIndex,
+                endMapIndex,
+                startPartition,
+                endPartition,
+                shuffleHandleWithMetrics,
+                context,
+                metrics,
+                rapidsConf.shuffleMultiThreadedMaxBytesInFlight,
+                canUseBatchFetch = canUseBatchFetch,
+                numReaderThreads = rapidsConf.shuffleMultiThreadedReaderThreads)
+            }
+          case _ =>
+            val shuffleHandle = RapidsShuffleInternalManagerBase.unwrapHandle(other)
+            ShuffleManagerShims.getReader(wrapped, shuffleHandle, startMapIndex, endMapIndex,
+              startPartition, endPartition, context, metrics)
+        }
       case other: ShuffleHandle if
         rapidsConf.isMultiThreadedShuffleManagerMode
           && rapidsConf.shuffleMultiThreadedReaderThreads > 0 =>
@@ -2303,28 +2628,59 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
     Utils.tryWithSafeFinally {
       unregisterGpuShuffle(shuffleId)
     } {
-      // We need to remove old shuffle blocks when Spark GC's a shuffle Id upstream.
-      // In order to do so, we need to find the IndexShuffleBlockResolver in use.
-      // We have two scenarios:
-      // 1) We could be running in some compatibility mode where IndexShuffleBlockResolver
-      //    (which comes from Spark) is the resolver we are using.
-      // 2) We are using our own GpuShuffleBlockResolver, which can keep data in its own
-      //    internal catalog, and it will also use the block manager to write map output
-      //    to disk.
-      val isbr = shuffleBlockResolver match {
-        case isbr: IndexShuffleBlockResolver => isbr
-        case gpur: GpuShuffleBlockResolverBase => gpur.wrapped
-        case _ =>
-          throw new IllegalStateException(
-            "unregisterShuffle called with unexpected resolver " +
-              s"$shuffleBlockResolver and blocks left to be cleaned")
-      }
-      Option(taskIdMapsForShuffle.remove(shuffleId)).foreach { mapTaskIds =>
-        mapTaskIds.synchronized {
-          mapTaskIds.iterator.foreach { mapTaskId =>
-            isbr.removeDataByMap(shuffleId, mapTaskId)
+      // Snapshot the mapIds this manager tracked for `shuffleId` once: the entry can only be
+      // removed from `taskIdMapsForShuffle` once.
+      val mapIds: Array[Long] =
+        Option(taskIdMapsForShuffle.remove(shuffleId)).map { set =>
+          set.synchronized {
+            val arr = new Array[Long](set.size)
+            var i = 0
+            set.iterator.foreach { m => arr(i) = m; i += 1 }
+            arr
+          }
+        }.getOrElse(Array.emptyLongArray)
+
+      if (rapidsConf.ressEnabled) {
+        // RESS owns the data lifecycle: every executor's RESS deletes the shuffle state it
+        // holds. Spark calls unregisterShuffle only on the driver, which registers the shuffle
+        // with ShuffleCleanupManager so executor polls pick it up. An executor (Spark
+        // local[*] mode, where driver == executor) calls its RESS client directly.
+        if (isDriver) {
+          val cleanupMgr = com.nvidia.spark.rapids.ShuffleCleanupManager.get
+          if (cleanupMgr != null) {
+            logInfo(s"[RESS] driver: registering shuffle $shuffleId for cleanup")
+            cleanupMgr.registerForCleanup(shuffleId)
+          } else {
+            logWarning(s"[RESS] driver: ShuffleCleanupManager not initialized, " +
+              s"shuffle $shuffleId data may not be cleaned up")
+          }
+        } else {
+          try {
+            maybeRessClient.get.removeShuffle(shuffleId)
+          } catch {
+            case t: Throwable =>
+              logWarning(s"[RESS] removeShuffle failed for shuffle=$shuffleId " +
+                s"localMapIds=${mapIds.length}: ${t.getMessage}")
           }
         }
+      } else {
+        // We need to remove old shuffle blocks when Spark GC's a shuffle Id upstream.
+        // In order to do so, we need to find the IndexShuffleBlockResolver in use.
+        // We have two scenarios:
+        // 1) We could be running in some compatibility mode where IndexShuffleBlockResolver
+        //    (which comes from Spark) is the resolver we are using.
+        // 2) We are using our own GpuShuffleBlockResolver, which can keep data in its own
+        //    internal catalog, and it will also use the block manager to write map output
+        //    to disk.
+        val isbr = shuffleBlockResolver match {
+          case isbr: IndexShuffleBlockResolver => isbr
+          case gpur: GpuShuffleBlockResolverBase => gpur.wrapped
+          case _ =>
+            throw new IllegalStateException(
+              "unregisterShuffle called with unexpected resolver " +
+                s"$shuffleBlockResolver and blocks left to be cleaned")
+        }
+        mapIds.foreach(mapId => isbr.removeDataByMap(shuffleId, mapId))
       }
       unregistered = wrapped.unregisterShuffle(shuffleId)
     }
@@ -2343,12 +2699,39 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
           Utils.tryWithSafeFinally {
             RapidsShuffleTransport.closeServerThenTransport(server, transport)
           } {
-            if (rapidsConf.isMultiThreadedShuffleManagerMode) {
-              RapidsShuffleInternalManagerBase.stopThreadPool()
+            // Runs even if closing the server or transport throws: the executor-local RESS
+            // stop closes the RESS store and removes its scratch.
+            Utils.tryWithSafeFinally {
+              stopRess()
+            } {
+              if (rapidsConf.isMultiThreadedShuffleManagerMode) {
+                RapidsShuffleInternalManagerBase.stopThreadPool()
+              }
             }
           }
         }
       }
     }
+  }
+
+  /** Close the RESS client and stop the executor-local RESS, each guarded so a failure in one
+   *  does not skip the other. */
+  private def stopRess(): Unit = {
+    if (!isDriver) {
+      try {
+        maybeRessClient.foreach(_.close())
+      } catch {
+        case t: Throwable => logWarning("[RESS] RESS client close failed during stop", t)
+      }
+    }
+    localRessService.foreach { service =>
+      try {
+        service.stop()
+        logInfo("[RESS_LOCAL] stopped executor-local RESS")
+      } catch {
+        case e: Throwable => logWarning("[RESS_LOCAL] failed to stop executor-local RESS", e)
+      }
+    }
+    localRessService = None
   }
 }

@@ -33,13 +33,16 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 trait GpuPartitioning extends Partitioning {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
-        _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
+        _useKudoGPUSlicing, _useMultiThreadedShuffle, _useRess,
+        _useRessHandoff) = {
     val rapidsConf = new RapidsConf(SQLConf.get)
     (rapidsConf.shuffleParitioningMaxCpuBatchSize,
       rapidsConf.shuffleCompressionMaxBatchMemory,
       GpuShuffleEnv.useGPUShuffle(rapidsConf),
       rapidsConf.shuffleKudoGpuSerializerEnabled,
-      GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf))
+      GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf),
+      rapidsConf.ressEnabled,
+      rapidsConf.ressHandoffEnabled)
   }
 
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
@@ -56,6 +59,10 @@ trait GpuPartitioning extends Partitioning {
   def usesKudoGPUSlicing: Boolean = _useKudoGPUSlicing
 
   def usesMultiThreadedShuffle: Boolean = _useMultiThreadedShuffle
+
+  def usesRess: Boolean = _useRess
+
+  def usesRessHandoff: Boolean = _useRessHandoff
 
   def sliceBatch(vectors: Array[RapidsHostColumnVector], start: Int, end: Int): ColumnarBatch = {
     var ret: ColumnarBatch = null
@@ -271,11 +278,14 @@ trait GpuPartitioning extends Partitioning {
   }
 
   def sliceInternalGpuOrCpuAndClose(numRows: Int, partitionIndexes: Array[Int],
-      partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
+      partitionColumns: Array[GpuColumnVector],
+      isLastBatch: Boolean = false): Array[(ColumnarBatch, Int)] = {
     // Both GPU slicers build a cuDF Table, which cannot hold a rows-only batch. The CPU
     // slicer cuts one by row count, and every shuffle writer accepts its zero-column slices.
     val rowsOnly = partitionColumns.isEmpty
-    if (usesKudoGPUSlicing && !rowsOnly) {
+    if (_useRess) {
+      sliceInternalForRess(numRows, partitionIndexes, partitionColumns, isLastBatch)
+    } else if (usesKudoGPUSlicing && !rowsOnly) {
       sliceAndSerializeOnGpu(numRows, partitionIndexes, partitionColumns)
     } else {
       val sliceOnGpu = usesGPUShuffle && !rowsOnly
@@ -284,8 +294,8 @@ trait GpuPartitioning extends Partitioning {
       } else {
         NvtxRegistry.SLICE_INTERNAL_CPU
       }
-      // If we are not using the Rapids shuffle we fall back to CPU splits way to avoid the hit
-      // for large number of small splits.
+      // If we are not using the Rapids shuffle we fall back to CPU splits way to avoid the
+      // hit for large number of small splits.
       nvtxId {
         if (sliceOnGpu) {
           val tmp = sliceInternalOnGpuAndClose(numRows, partitionIndexes, partitionColumns)
@@ -295,6 +305,62 @@ trait GpuPartitioning extends Partitioning {
         }
       }
     }
+  }
+
+  /**
+   * RESS path: run the GPU Kudo split-and-serialize kernel and emit a single carrier
+   * ColumnarBatch wrapping the device-resident output ([[GpuKudoSerializedPartitionedColumn]]).
+   * The carrier is consumed downstream by the RESS-side threaded writer, which D2Hs the
+   * per-partition byte-offsets buffer and fires the IPC commit. The partitioner does no
+   * host-side prep and no writer call.
+   */
+  private def sliceInternalForRess(
+      numRows: Int,
+      partitionIndexes: Array[Int],
+      partitionColumns: Array[GpuColumnVector],
+      isLastBatch: Boolean): Array[(ColumnarBatch, Int)] =
+      NvtxRegistry.SLICE_INTERNAL_RESS {
+    // We need to make sure that we have a null count calculated ahead of time.
+    // This should be a temp work around. Following the pattern of other slicers.
+    partitionColumns.foreach(_.getBase.getNullCount)
+
+    val carrierBatch = withResource(partitionColumns) { _ =>
+      withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
+        val dmbs = NvtxRegistry.GPU_KUDO_SERIALIZE {
+          withRetryNoSplit {
+            KudoGpuSerializer.splitAndSerializeToDevice(table, partitionIndexes.tail: _*)
+          }
+        }
+        closeOnExcept(dmbs) { _ =>
+          // The kudo split-serialize kernel runs on the PTDS stream. RESS exports `data` as a
+          // CUDA IPC pointer that the RESS *server* reads via cudaMemcpy from a DIFFERENT process.
+          // Cross-process access to stream-ordered (cudaMallocAsync) memory is only valid after the
+          // PRODUCING stream is synchronized — wall-clock latency is not sufficient; the driver
+          // does not make the pages accessible to the peer mapping until then. Without this sync
+          // the server's D2H faults (SEGV_ACCERR in cuMemcpy). The old blocking writer masked it
+          // (fut.get() stalled long enough for the kernel to drain); the async writer removes that
+          // stall, so we sync the producing stream explicitly here before the IPC export.
+          Cuda.DEFAULT_STREAM.sync()
+          val data = dmbs(0)
+          val offsets = dmbs(1)
+          val hasRows = Array.tabulate(numPartitions) { i =>
+            val rs = partitionIndexes(i)
+            val re = if (i + 1 < numPartitions) partitionIndexes(i + 1) else numRows
+            re > rs
+          }
+          GpuKudoSerializedPartitionedColumn.from(
+            data, offsets, hasRows, isLastBatch, numRows, numPartitions)
+        }
+      }
+    }
+    // Do NOT release the GPU semaphore here. The carrier still holds device
+    // buffers (data + offsets) that the downstream RESS-side writer will access;
+    // the semaphore must be held until the writer is done with them.
+
+    // Single-entry: the RESS-side threaded writer iterates records as carriers,
+    // not per-partition slices. The sentinel partitionId 0 is unused on the RESS
+    // path since partition routing is encoded inside the carrier's offsets.
+    Array((carrierBatch, 0))
   }
 
   /**

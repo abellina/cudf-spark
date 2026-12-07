@@ -34,6 +34,10 @@ public final class RessLife {
     private static final boolean ENABLED = !"0".equals(System.getenv("RESS_LIFE_LOG"));
     private static final boolean PARTITIONS = "1".equals(System.getenv("RESS_LIFE_PARTITIONS"));
 
+
+    /** True when lifecycle events are logged. */
+    public static boolean enabled() { return ENABLED; }
+
     /** True when per-partition events are logged. They need batch events on as well. */
     public static boolean partitions() { return ENABLED && PARTITIONS; }
 

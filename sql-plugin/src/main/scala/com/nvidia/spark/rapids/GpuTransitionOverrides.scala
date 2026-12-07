@@ -75,11 +75,24 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
 
   /** Adds the appropriate coalesce after a shuffle depending on the type of shuffle configured */
   private def addPostShuffleCoalesce(plan: SparkPlan): SparkPlan = {
-    if (GpuShuffleEnv.useGPUShuffle(rapidsConf)) {
+    // RESS defaultApi keeps handoff ON for the write, so usesGpuBatchShuffleOutput is true here,
+    // but the classic reader returns SERIALIZED (KudoSerializedTableColumn) batches on read.
+    // Use GpuShuffleCoalesceExec to GPU-deserialize instead of GpuCoalesceBatches (which would
+    // ClassCast KudoSerializedTableColumn -> GpuColumnVector).
+    if (usesGpuBatchShuffleOutput && !rapidsConf.ressReaderDefaultApi) {
       GpuCoalesceBatches(plan, TargetSize(rapidsConf.gpuTargetBatchSizeBytes))
     } else {
       GpuShuffleCoalesceExec(plan, rapidsConf.gpuTargetBatchSizeBytes)
     }
+  }
+
+  /**
+   * True for RAPIDS shuffle and for RESS handoff. The RESS handoff reader returns GPU
+   * ColumnarBatches; with spark.rapids.ress.reader.defaultApi the read side is serialized and
+   * addPostShuffleCoalesce uses GpuShuffleCoalesceExec instead.
+   */
+  private def usesGpuBatchShuffleOutput: Boolean = {
+    GpuShuffleEnv.useGPUShuffle(rapidsConf) || rapidsConf.ressHandoffEnabled
   }
 
   /**
@@ -989,8 +1002,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         }
         updatedPlan = insertColumnarFromGpu(updatedPlan)
         updatedPlan = insertCoalesce(updatedPlan)
-        // only insert shuffle coalesces when using normal shuffle
-        if (!GpuShuffleEnv.useGPUShuffle(rapidsConf)) {
+        // Only insert serialized shuffle coalesces when the shuffle read side produces
+        // serialized batches, i.e. everything except RAPIDS (UCX/CACHE_ONLY) shuffle.
+        if (!usesGpuBatchShuffleOutput) {
           updatedPlan = insertShuffleCoalesce(updatedPlan)
         }
         if (plan.conf.adaptiveExecutionEnabled) {

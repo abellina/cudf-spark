@@ -128,6 +128,19 @@ object NvtxRegistry {
   val QUEUE_FETCHED: NvtxId = NvtxId("queueFetched", NvtxColor.YELLOW, "MT shuffle manager is " +
     "using the RapidsShuffleBlockFetcherIterator to queue the next set of fetched results")
 
+  val FETCH_NETTY_WAIT: NvtxId = NvtxId("Fetch:netty:wait", NvtxColor.RED,
+    "Task thread is blocked in RapidsShuffleBlockFetcherIterator.results.take() — " +
+    "waiting for netty to deliver a fetched block. If this dominates, raise " +
+    "spark.reducer.maxSizeInFlight or spark.shuffle.io.numConnectionsPerPeer.")
+
+  val FETCH_SPARK_DEFER: NvtxId = NvtxId("Fetch:spark:defer", NvtxColor.ORANGE,
+    "Spark fetcher deferred a fetch request because adding it would exceed " +
+    "spark.reducer.maxSizeInFlight. Visible per-deferral push.")
+
+  val LIMITER_RAPIDS_REJECT: NvtxId = NvtxId("Limiter:rapids:reject", NvtxColor.PURPLE,
+    "Rapids BytesInFlightLimiter rejected a block — host-memory cap reached " +
+    "(spark.rapids.shuffle.multiThreaded.maxBytesInFlight). Block deferred to pendingIts.")
+
   val RAPIDS_CACHING_WRITER_WRITE: NvtxId = NvtxId("RapidsCachingWriter.write", NvtxColor.CYAN,
     "Rapids Shuffle Manager (ucx) writing")
 
@@ -234,6 +247,42 @@ object NvtxRegistry {
 
   val PARQUET_BUFFER_FILE_SPLIT: NvtxId = NvtxId("parquet buffer file split",
     NvtxColor.YELLOW, "Splitting Parquet file into buffer chunks for reading")
+
+  val PARQUET_BUFFER_FILE_SPLIT_ALLOC: NvtxId = NvtxId(
+    "parquet buffer file split allocation", NvtxColor.RED,
+    "Allocating the host buffer for a Parquet file split, including retry wait time")
+
+  val PARQUET_BUFFER_FILE_SPLIT_ESTIMATE: NvtxId = NvtxId(
+    "parquet buffer file split estimate", NvtxColor.CYAN,
+    "Estimating Parquet split output size and read-buffer metric bytes")
+
+  val PARQUET_BUFFER_FILE_SPLIT_COPY_BLOCKS: NvtxId = NvtxId(
+    "parquet buffer file split copy blocks", NvtxColor.GREEN,
+    "Copying Parquet block data into the split buffer, including CPU decompression when enabled")
+
+  val PARQUET_BUFFER_FILE_SPLIT_LOCAL_COPY: NvtxId = NvtxId(
+    "parquet buffer file split local copy", NvtxColor.DARK_GREEN,
+    "Copying Parquet block data from the local file cache into the split buffer")
+
+  val PARQUET_BUFFER_FILE_SPLIT_COALESCE_REMOTE: NvtxId = NvtxId(
+    "parquet buffer file split coalesce remote ranges", NvtxColor.CYAN,
+    "Coalescing Parquet remote read ranges before issuing the remote read")
+
+  val PARQUET_BUFFER_FILE_SPLIT_REMOTE_READ: NvtxId = NvtxId(
+    "parquet buffer file split remote read", NvtxColor.RED,
+    "Reading Parquet block data from remote storage such as S3 into the split host buffer")
+
+  val PARQUET_BUFFER_FILE_SPLIT_FILECACHE_COMPLETE: NvtxId = NvtxId(
+    "parquet buffer file split file cache complete", NvtxColor.ORANGE,
+    "Completing file-cache population after remote Parquet ranges have been read")
+
+  val PARQUET_BUFFER_FILE_SPLIT_WRITE_FOOTER: NvtxId = NvtxId(
+    "parquet buffer file split write footer", NvtxColor.PURPLE,
+    "Writing rewritten Parquet footer metadata into the split buffer")
+
+  val PARQUET_BUFFER_FILE_SPLIT_MAKE_SPILLABLE: NvtxId = NvtxId(
+    "parquet buffer file split make spillable", NvtxColor.BLUE,
+    "Registering the completed Parquet split host buffer with the spill framework")
 
   val ORC_BUFFER_FILE_SPLIT: NvtxId = NvtxId("orc buffer file split", NvtxColor.YELLOW,
     "Splitting ORC file into buffer chunks for reading")
@@ -454,6 +503,9 @@ object NvtxRegistry {
 
   val SLICE_INTERNAL_CPU: NvtxId = NvtxId("sliceInternalOnCpu", NvtxColor.CYAN,
     "Slicing partition data on CPU")
+
+  val SLICE_INTERNAL_RESS: NvtxId = NvtxId("sliceInternalForRess", NvtxColor.GREEN,
+    "RESS zero-copy D2H: size pass + AllocateBuffer RPC + cursor D2H + stream.sync")
 
   // Serialization and deserialization
   val READ_HEADER: NvtxId = NvtxId("Read Header", NvtxColor.YELLOW,
@@ -706,6 +758,14 @@ object NvtxRegistry {
   val GPU_RANGE: NvtxId = NvtxId("GpuRange", NvtxColor.DARK_GREEN,
     "Generating range of values on GPU")
 
+  // RESS (RAPIDS External Shuffle Service) operations
+  val RESS_FETCH_BLOCK: NvtxId = NvtxId("RESS fetch block", NvtxColor.GREEN,
+    "Fetching a shuffle block from RESS (raw bytes, no LZ4 decompression)")
+
+  val RESS_WRITER_WRITE: NvtxId = NvtxId("RessWriter.write", NvtxColor.RED,
+    "Rapids Shuffle Manager (RESS) writing. The counterpart to ThreadedWriter.write on the " +
+      "non-RESS path")
+
   def init(): Unit = {
     register(ACQUIRE_GPU)
     register(RELEASE_GPU)
@@ -716,6 +776,9 @@ object NvtxRegistry {
     register(PARALLEL_DESERIALIZER_ITERATOR_NEXT)
     register(BATCH_WAIT)
     register(QUEUE_FETCHED)
+    register(FETCH_NETTY_WAIT)
+    register(FETCH_SPARK_DEFER)
+    register(LIMITER_RAPIDS_REJECT)
     register(RAPIDS_CACHING_WRITER_WRITE)
     register(GET_MAP_SIZES_BY_EXEC_ID)
     register(GPU_COALESCE_BATCHES_COLLECT)
@@ -750,6 +813,15 @@ object NvtxRegistry {
     register(PARQUET_GET_BLOCKS_WITH_FILTER)
     register(PARQUET_CLIP_SCHEMA)
     register(PARQUET_BUFFER_FILE_SPLIT)
+    register(PARQUET_BUFFER_FILE_SPLIT_ALLOC)
+    register(PARQUET_BUFFER_FILE_SPLIT_ESTIMATE)
+    register(PARQUET_BUFFER_FILE_SPLIT_COPY_BLOCKS)
+    register(PARQUET_BUFFER_FILE_SPLIT_LOCAL_COPY)
+    register(PARQUET_BUFFER_FILE_SPLIT_COALESCE_REMOTE)
+    register(PARQUET_BUFFER_FILE_SPLIT_REMOTE_READ)
+    register(PARQUET_BUFFER_FILE_SPLIT_FILECACHE_COMPLETE)
+    register(PARQUET_BUFFER_FILE_SPLIT_WRITE_FOOTER)
+    register(PARQUET_BUFFER_FILE_SPLIT_MAKE_SPILLABLE)
     register(ORC_BUFFER_FILE_SPLIT)
     register(AVRO_BUFFER_FILE_SPLIT)
     register(JSON_CONVERT_TABLE)
@@ -821,6 +893,7 @@ object NvtxRegistry {
     register(SHUFFLE_CONCAT_CPU)
     register(SLICE_INTERNAL_GPU)
     register(SLICE_INTERNAL_CPU)
+    register(SLICE_INTERNAL_RESS)
     register(BATCH_RECEIVED)
     register(READ_HEADER)
     register(READ_BATCH)
@@ -898,6 +971,8 @@ object NvtxRegistry {
     register(DISK_SPILL)
     register(DEVICE_SPILL)
     register(GPU_RANGE)
+    register(RESS_FETCH_BLOCK)
+    register(RESS_WRITER_WRITE)
   }
 }
 

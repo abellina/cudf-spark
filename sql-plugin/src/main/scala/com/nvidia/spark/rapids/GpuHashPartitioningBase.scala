@@ -130,13 +130,14 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
     //  We are doing this here because the cudf partition command is at this level
     NvtxRegistry.HASH_PARTITION {
+      val isLast = GpuColumnVector.isTaggedAsFinalBatch(batch)
       val numRows = batch.numRows
       val (partitionIndexes, partitionColumns) = {
         NvtxRegistry.HASH_PARTITION_SLICE {
           partitionInternalAndClose(batch)
         }
       }
-      sliceInternalGpuOrCpuAndClose(numRows, partitionIndexes, partitionColumns)
+      sliceInternalGpuOrCpuAndClose(numRows, partitionIndexes, partitionColumns, isLast)
     }
   }
 

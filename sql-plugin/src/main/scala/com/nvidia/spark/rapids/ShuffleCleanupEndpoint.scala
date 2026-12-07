@@ -22,9 +22,12 @@ import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.jni.RmmSpark
 
+import org.apache.spark.SparkEnv
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.sql.rapids.{GpuShuffleEnv, ProxyRapidsShuffleInternalManagerBase,
+  RapidsShuffleInternalManagerBase}
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 /**
  * Executor-side endpoint for shuffle cleanup coordination.
@@ -75,6 +78,8 @@ class ShuffleCleanupEndpoint(
 
   @volatile private var shutdownHookAdded = false
   @volatile private var closed = false
+  // Removable ref for the ordered ShutdownHookManager hook (see start()).
+  @volatile private var shutdownHookRef: AnyRef = _
 
   /** Whether `start` added the JVM shutdown hook, for tests. */
   private[rapids] def isShutdownHookAdded: Boolean = shutdownHookAdded
@@ -93,22 +98,27 @@ class ShuffleCleanupEndpoint(
     
     // Add shutdown hook to ensure finalCleanup is called on JVM termination. A UCX endpoint has
     // no final cleanup, so it adds no hook.
+    //
+    // The hook is registered with Spark's ShutdownHookManager, which runs hooks in priority
+    // order, not with Runtime.addShutdownHook, whose hooks run concurrently. finalCleanup frees
+    // RESS blocks into the pageable pool, which the native memory teardown hook (priority 20)
+    // releases. Priority 25 runs this hook first.
     synchronized {
-    if (!shutdownHookAdded && ucxReclaimer.isEmpty) {
-      shutdownHookAdded = true
-      Runtime.getRuntime.addShutdownHook(new Thread("rapids-shuffle-cleanup-shutdown") {
-        override def run(): Unit = {
-          if (!closed) {
-            logInfo("Shutdown hook triggered, performing final cleanup")
-            try {
-              finalCleanup()
-            } catch {
-              case e: Exception =>
-                logWarning("Error during shutdown hook cleanup", e)
+      if (!shutdownHookAdded && ucxReclaimer.isEmpty) {
+        shutdownHookAdded = true
+        shutdownHookRef = TrampolineUtil.addShutdownHook(25, new Runnable {
+          override def run(): Unit = {
+            if (!closed) {
+              logInfo("Shutdown hook triggered, performing final cleanup")
+              try {
+                finalCleanup()
+              } catch {
+                case e: Exception =>
+                  logWarning("Error during shutdown hook cleanup", e)
+              }
             }
           }
-        }
-      })
+        })
       }
     }
   }
@@ -122,7 +132,7 @@ class ShuffleCleanupEndpoint(
 
     response match {
       case RapidsShuffleCleanupResponseMsg(shuffleIds) if shuffleIds.nonEmpty =>
-        logDebug(s"Received ${shuffleIds.length} shuffles to clean up: " +
+        logInfo(s"[RESS-CLEANUP] Received ${shuffleIds.length} shuffles to clean up: " +
           s"${shuffleIds.mkString(", ")}")
         processCleanup(shuffleIds)
 
@@ -140,28 +150,27 @@ class ShuffleCleanupEndpoint(
    */
   private def processCleanup(shuffleIds: Array[Int]): Unit = {
     val catalog = GpuShuffleEnv.getMultithreadedCatalog
-    if (catalog.isEmpty) {
-      logDebug("MultithreadedShuffleBufferCatalog not available, skipping cleanup")
-      // Still report empty stats so driver knows we processed the request
-      val emptyStats = shuffleIds.map(id => ShuffleCleanupStats(id, 0, 0))
-      reportStats(emptyStats)
-      return
-    }
-
-    val mtCatalog = catalog.get
     val statsBuffer = new ArrayBuffer[ShuffleCleanupStats]()
 
     shuffleIds.foreach { shuffleId =>
       try {
-        val stats = mtCatalog.unregisterShuffle(shuffleId)
+        val stats = catalog.flatMap(_.unregisterShuffle(shuffleId))
+        unregisterShuffleManager(shuffleId)
         stats match {
           case Some(s) =>
             logDebug(s"Cleaned up shuffle $shuffleId: " +
               s"bytesFromMemory=${s.bytesFromMemory}, bytesFromDisk=${s.bytesFromDisk}")
             statsBuffer += s
           case None =>
-            // This executor didn't have data for this shuffle
-            logDebug(s"No data for shuffle $shuffleId on this executor")
+            // This executor either did not have multithreaded catalog data for
+            // this shuffle, or the catalog is not enabled. Still report zero
+            // stats so the driver knows this cleanup request was processed.
+            if (catalog.isEmpty) {
+              logDebug("MultithreadedShuffleBufferCatalog not available for " +
+                s"shuffle $shuffleId; cleaned up via shuffle manager only")
+            } else {
+              logDebug(s"No data for shuffle $shuffleId on this executor")
+            }
             // Report zero stats so driver knows we processed it
             statsBuffer += ShuffleCleanupStats(shuffleId, 0, 0)
         }
@@ -175,6 +184,38 @@ class ShuffleCleanupEndpoint(
 
     if (statsBuffer.nonEmpty) {
       reportStats(statsBuffer.toArray)
+    }
+  }
+
+  /**
+   * Route cleanup through the active RAPIDS shuffle manager as well as the
+   * multithreaded catalog. This is what reaches the RESS removeBlocks path.
+   */
+  private def unregisterShuffleManager(shuffleId: Int): Unit = {
+    try {
+      val env = SparkEnv.get
+      if (env == null || env.shuffleManager == null) {
+        logDebug(s"Shuffle manager not available for cleanup of shuffle $shuffleId")
+        return
+      }
+      env.shuffleManager match {
+        case proxy: ProxyRapidsShuffleInternalManagerBase =>
+          proxy.getRealImpl match {
+            case rapids: RapidsShuffleInternalManagerBase =>
+              rapids.unregisterShuffle(shuffleId)
+            case other =>
+              logDebug(s"Skipping shuffle manager cleanup for shuffle $shuffleId; " +
+                s"unexpected real shuffle manager ${other.getClass}")
+          }
+        case rapids: RapidsShuffleInternalManagerBase =>
+          rapids.unregisterShuffle(shuffleId)
+        case other =>
+          logDebug(s"Skipping shuffle manager cleanup for shuffle $shuffleId; " +
+            s"unexpected shuffle manager ${other.getClass}")
+      }
+    } catch {
+      case e: Exception =>
+        logWarning(s"Failed to unregister shuffle $shuffleId from shuffle manager", e)
     }
   }
 
@@ -200,6 +241,19 @@ class ShuffleCleanupEndpoint(
     }
     closed = true
     logInfo(s"Shutting down ShuffleCleanupEndpoint on executor $executorId")
+
+    // Deregister the ordered shutdown hook -- we clean up synchronously below while
+    // RMM is still alive. removeShutdownHook throws if the JVM is already inside
+    // shutdown; in that case the hook's own `closed` guard makes it a no-op.
+    val hookRef = shutdownHookRef
+    if (hookRef != null) {
+      try {
+        TrampolineUtil.removeShutdownHook(hookRef)
+      } catch {
+        case _: Throwable => // already shutting down; `closed` guard handles it
+      }
+      shutdownHookRef = null
+    }
 
     // Stop the scheduled polling first
     executorService.shutdown()
@@ -261,34 +315,59 @@ class ShuffleCleanupEndpoint(
   }
 
   /**
-   * Perform final cleanup of all shuffles in the catalog.
-   * Called during executor shutdown to ensure no data is left behind.
+   * Returns the active RAPIDS shuffle manager if available.
+   */
+  private def getRapidsShuffleManager(): Option[RapidsShuffleInternalManagerBase] = {
+    Option(SparkEnv.get).flatMap { env =>
+      env.shuffleManager match {
+        case proxy: ProxyRapidsShuffleInternalManagerBase =>
+          proxy.getRealImpl match {
+            case rapids: RapidsShuffleInternalManagerBase => Some(rapids)
+            case _ => None
+          }
+        case rapids: RapidsShuffleInternalManagerBase => Some(rapids)
+        case _ => None
+      }
+    }
+  }
+
+  /**
+   * Perform final cleanup of all shuffles at executor shutdown.
+   * Handles both multithreaded-catalog (skipMerge) and RESS modes.
    */
   private def finalCleanup(): Unit = {
     val catalog = GpuShuffleEnv.getMultithreadedCatalog
-    if (catalog.isEmpty) {
-      return
+
+    val shuffleIds: Seq[Int] = catalog match {
+      case Some(mtCatalog) =>
+        mtCatalog.getActiveShuffleIds.toSeq
+      case None =>
+        // RESS mode: get tracked shuffle IDs directly from the shuffle manager
+        getRapidsShuffleManager()
+          .map(_.getRegisteredShuffleIds())
+          .getOrElse(Seq.empty[Int])
     }
 
-    val mtCatalog = catalog.get
-    // Get all active shuffle IDs and clean them up
-    val activeShuffleIds = mtCatalog.getActiveShuffleIds
-    if (activeShuffleIds.isEmpty) {
+    if (shuffleIds.isEmpty) {
       logDebug("No active shuffles to clean up during shutdown")
       return
     }
 
-    logInfo(s"Final cleanup: cleaning ${activeShuffleIds.size} active shuffle(s)")
+    logInfo(s"[RESS-CLEANUP] Final cleanup: cleaning ${shuffleIds.length} shuffle(s): " +
+      shuffleIds.mkString(", "))
     val statsBuffer = new ArrayBuffer[ShuffleCleanupStats]()
 
-    activeShuffleIds.foreach { shuffleId =>
+    shuffleIds.foreach { shuffleId =>
       try {
-        val stats = mtCatalog.unregisterShuffle(shuffleId)
-        stats.foreach { s =>
-          logDebug(s"Final cleanup: shuffle $shuffleId - " +
-            s"bytesFromMemory=${s.bytesFromMemory}, bytesFromDisk=${s.bytesFromDisk}")
-          statsBuffer += s
+        catalog.foreach { mtCatalog =>
+          val stats = mtCatalog.unregisterShuffle(shuffleId)
+          stats.foreach { s =>
+            logDebug(s"Final cleanup: shuffle $shuffleId - " +
+              s"bytesFromMemory=${s.bytesFromMemory}, bytesFromDisk=${s.bytesFromDisk}")
+            statsBuffer += s
+          }
         }
+        unregisterShuffleManager(shuffleId)
       } catch {
         case e: Exception =>
           logWarning(s"Failed to clean up shuffle $shuffleId during shutdown", e)

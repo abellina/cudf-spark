@@ -35,6 +35,13 @@ import org.apache.spark.network.shuffle.ExecutorDiskUtils;
  */
 public final class RessFileManager {
 
+    /** Resolves a file name to its path in the executor's own DiskBlockManager, which creates
+     *  the sub-directory itself, under its lock. Local mode registers one per executor. */
+    public interface FileResolver {
+        File getFile(String filename);
+    }
+
+
     /** An executor's registered DiskBlockManager roots and sub-directory count. */
     private static final class ExecutorDirs {
         final String[] localDirs;
@@ -50,6 +57,10 @@ public final class RessFileManager {
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, ExecutorDirs>> executorDirs =
         new ConcurrentHashMap<>();
 
+    // appId -> (execId -> resolver). Local mode: the executor's DiskBlockManager.
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, FileResolver>> resolvers =
+        new ConcurrentHashMap<>();
+
     public RessFileManager() {
     }
 
@@ -63,10 +74,25 @@ public final class RessFileManager {
             .put(execId, new ExecutorDirs(dirs.clone(), subDirsPerLocalDir));
     }
 
+    /** Record the executor's DiskBlockManager resolver (local mode). RESS then asks it for every
+     *  path and creates no directory itself. */
+    public void registerExecutorFileResolver(String appId, String execId, FileResolver r) {
+        if (appId == null || execId == null || r == null) {
+            return;
+        }
+        resolvers.computeIfAbsent(appId, k -> new ConcurrentHashMap<>()).put(execId, r);
+    }
+
+    private FileResolver lookupResolver(String appId, String execId) {
+        ConcurrentHashMap<String, FileResolver> perExec = resolvers.get(appId);
+        return perExec == null ? null : perExec.get(execId);
+    }
+
     /** Forget an app's registration. Files are left to the dirs' owner (YARN appcache cleanup,
      *  or the local-mode DiskBlockManager on stop), as with Spark's external shuffle service. */
     void removeApp(String appId) {
         executorDirs.remove(appId);
+        resolvers.remove(appId);
     }
 
     /** Registered dirs for (app, exec), or null if unregistered or the app was removed. */
@@ -88,6 +114,10 @@ public final class RessFileManager {
      *  @throws IllegalStateException if the executor never registered its dirs */
     File partFileCompressedBatch(String appId, String execId, int shuffleId,
                                  long mapId, int batchIndex) {
+        FileResolver r = lookupResolver(appId, execId);
+        if (r != null) {
+            return r.getFile(cdataName(shuffleId, mapId, batchIndex));
+        }
         ExecutorDirs d = lookup(appId, execId);
         if (d == null) {
             throw new IllegalStateException(
@@ -107,12 +137,14 @@ public final class RessFileManager {
         if (batchIndices == null) {
             return;
         }
-        ExecutorDirs d = lookup(appId, execId);
-        if (d == null) {
+        FileResolver r = lookupResolver(appId, execId);
+        ExecutorDirs d = r == null ? lookup(appId, execId) : null;
+        if (r == null && d == null) {
             return;
         }
         for (int b : batchIndices) {
-            File f = sparkPath(d, cdataName(shuffleId, mapId, b));
+            String name = cdataName(shuffleId, mapId, b);
+            File f = r != null ? r.getFile(name) : sparkPath(d, name);
             if (f.exists()) {
                 f.delete();
             }

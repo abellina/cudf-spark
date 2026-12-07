@@ -39,6 +39,7 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
    * temporary value.
    */
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
+    val isLast = GpuColumnVector.isTaggedAsFinalBatch(batch)
     if (batch.numCols == 0) {
       Array(batch).zipWithIndex
     } else {
@@ -47,7 +48,8 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
       sliceInternalGpuOrCpuAndClose(
         batch.numRows,
         Array(0),
-        GpuColumnVector.extractColumns(batch))
+        GpuColumnVector.extractColumns(batch),
+        isLast)
     }
   }
 

@@ -58,4 +58,27 @@ public final class RessStall {
             "[RESS_STALL] budget=%s op=%s waitedMs=%d held=%d/%dMiB waiters=%d ctx=%s",
             budget, op, waitedMs, heldMiB, limitMiB, waiters, ctx == null ? "-" : ctx));
     }
+
+    /** A caller starts waiting on {@code budget}. */
+    public static void enter(String budget, long heldMiB, long limitMiB,
+                             int waiters, String ctx) {
+        emit(budget, "enter", 0L, heldMiB, limitMiB, waiters, ctx);
+    }
+
+    /** A caller has waited {@code waitedMs} on {@code budget} past its log threshold. */
+    public static void exceeded(String budget, long waitedMs, long heldMiB, long limitMiB,
+                                int waiters, String ctx) {
+        emit(budget, "exceeded", waitedMs, heldMiB, limitMiB, waiters, ctx);
+    }
+
+    /** Same as {@link #proceed}. */
+    public static void report(String budget, long waitedMs, long heldMiB, long limitMiB,
+                              int waiters, String ctx) {
+        proceed(budget, waitedMs, heldMiB, limitMiB, waiters, ctx);
+    }
+
+    /** True when stall reporting is on, so a caller can skip building a context string. */
+    public static boolean enabled() {
+        return LOG.isLoggable(Level.INFO);
+    }
 }
