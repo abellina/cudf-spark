@@ -76,6 +76,7 @@ case class GpuRoundRobinPartitioning(numPartitions: Int)
     if (batch.numCols() <= 0) {
       return Array(batch).zipWithIndex
     }
+    val isLast = GpuColumnVector.isTaggedAsFinalBatch(batch)
     NvtxRegistry.ROUND_ROBIN_PARTITION.push()
     try {
       val numRows = batch.numRows
@@ -87,7 +88,7 @@ case class GpuRoundRobinPartitioning(numPartitions: Int)
           NvtxRegistry.ROUND_ROBIN_PARTITION_SLICE.pop()
         }
       }
-      sliceInternalGpuOrCpuAndClose(numRows, partitionIndexes, partitionColumns)
+      sliceInternalGpuOrCpuAndClose(numRows, partitionIndexes, partitionColumns, isLast)
     } finally {
       NvtxRegistry.ROUND_ROBIN_PARTITION.pop()
     }

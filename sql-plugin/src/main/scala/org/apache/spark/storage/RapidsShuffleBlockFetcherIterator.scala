@@ -28,6 +28,7 @@ import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, HashMap, HashSet, Queue}
 import scala.util.{Failure, Success}
 
+import com.nvidia.spark.rapids.NvtxRegistry
 import org.roaringbitmap.RoaringBitmap
 
 import org.apache.spark.{MapOutputTracker, SparkEnv, TaskContext}
@@ -114,7 +115,8 @@ final class RapidsShuffleBlockFetcherIterator(
     checksumEnabled: Boolean,
     checksumAlgorithm: String,
     shuffleMetrics: ShuffleReadMetricsReporter,
-    doBatchFetch: Boolean)
+    doBatchFetch: Boolean,
+    forceRemoteFetch: Boolean = false)
   extends Iterator[(BlockId, InputStream)] with DownloadFileManager with Logging {
 
   import RapidsShuffleBlockFetcherIterator._
@@ -135,6 +137,65 @@ final class RapidsShuffleBlockFetcherIterator(
    */
   private[this] var numBlocksProcessed = 0
 
+  /**
+   * How long a single results.poll() waits before the stall is reported. Not a failure
+   * threshold: the iterator keeps waiting, this only makes an otherwise silent wait visible.
+   */
+  private[this] val fetchStallReportMs = 60000L
+
+  /**
+   * Log the fetch accounting when a poll expires. A wait is legitimate while a request is in
+   * flight; a wait with nothing in flight and nothing remaining is not, because no result can
+   * then arrive. The second case violates the `(0 == reqsInFlight) == (0 == bytesInFlight)`
+   * invariant this class asserts on entry but never re-checks, and which no YARN executor
+   * evaluates at all since containers launch without -ea.
+   */
+  private def reportFetchStall(waitedNs: Long): Unit = synchronized {
+    val waitedMs = TimeUnit.NANOSECONDS.toMillis(waitedNs)
+    val queued = fetchRequests.size
+    val deferred = deferredFetchRequests.values.map(_.size).sum
+    val stuck = reqsInFlight == 0 && bytesInFlight > 0
+    val base = s"[RESS] fetch stalled ${waitedMs}ms blocks=$numBlocksProcessed/$numBlocksToFetch " +
+      s"reqsInFlight=$reqsInFlight bytesInFlight=$bytesInFlight " +
+      s"maxBytesInFlight=$maxBytesInFlight queuedReqs=$queued deferredReqs=$deferred " +
+      s"stage=${context.stageId()} partition=${context.partitionId()} " +
+      s"task=${context.taskAttemptId()}"
+    if (stuck) {
+      logError(s"$base -- UNRECOVERABLE: nothing is in flight, so no further result can be " +
+        "enqueued and no queued request can be sent (bytesInFlight must be 0 when " +
+        "reqsInFlight is 0). This task cannot make progress.")
+    } else {
+      logWarning(base)
+    }
+  }
+
+
+  /**
+   * Single mutation point for the in-flight byte counter, so every adjustment is on the record.
+   *
+   * The counter gates `isRemoteBlockFetchable`; if adds and subtracts do not pair exactly the
+   * throttle is computed against a fiction. `+=` happens once per `sendRequest` for the whole
+   * request, while the matching subtractions are per-result and sit under branches, so the
+   * pairing is not obvious by inspection. Log both sides with the block or request they belong
+   * to and the running total, so an imbalance can be attributed to a site rather than inferred.
+   */
+  private def adjustBytesInFlight(delta: Long, site: String, detail: String): Unit = {
+    val before = bytesInFlight
+    bytesInFlight += delta
+    logDebug(s"[RESS_LEDGER] bytes site=$site delta=$delta before=$before after=$bytesInFlight " +
+      s"reqsInFlight=$reqsInFlight $detail stage=${context.stageId()} " +
+      s"partition=${context.partitionId()} task=${context.taskAttemptId()}")
+  }
+
+  /** Same, for the request counter that pairs with it. */
+  private def adjustReqsInFlight(delta: Int, site: String, detail: String): Unit = {
+    val before = reqsInFlight
+    reqsInFlight += delta
+    logDebug(s"[RESS_LEDGER] reqs site=$site delta=$delta before=$before after=$reqsInFlight " +
+      s"bytesInFlight=$bytesInFlight $detail stage=${context.stageId()} " +
+      s"partition=${context.partitionId()} task=${context.taskAttemptId()}")
+  }
+
   private[this] val startTimeNs = System.nanoTime()
 
   /** Host local blocks to fetch, excluding zero-sized blocks. */
@@ -145,6 +206,7 @@ final class RapidsShuffleBlockFetcherIterator(
    * [[org.apache.spark.network.BlockTransferService]] into a synchronous model (iterator).
    */
   private[this] val results = new LinkedBlockingQueue[FetchResult]
+
 
   /**
    * Queue of fetch requests to issue; we'll pull requests off this gradually to make sure that
@@ -198,6 +260,12 @@ final class RapidsShuffleBlockFetcherIterator(
   private[this] val pushBasedFetchHelper = new RapidsPushBasedFetchHelper(
     this, shuffleClient, blockManager, mapOutputTracker)
 
+  private[this] def isRessAddress(address: BlockManagerId): Boolean =
+    address.executorId == RESS_SERVICE_EXECUTOR_ID
+
+  private[this] def isLocalRessAddress(address: BlockManagerId): Boolean =
+    isRessAddress(address) && address.host == blockManager.blockManagerId.host
+
   initialize()
 
   override def createTempFile(transportConf: TransportConf): DownloadFile = {
@@ -224,10 +292,20 @@ final class RapidsShuffleBlockFetcherIterator(
     synchronized {
       isZombie = true
     }
-    // Release buffers in the results queue
-    val iter = results.iterator()
-    while (iter.hasNext) {
-      val result = iter.next()
+    // Release buffers in the results queue.
+    //
+    // CRITICAL: use poll() (which atomically removes from queue), NOT
+    // iterator() (which is weakly consistent and DOESN'T remove items).
+    // RAPIDS supports multi-threaded consumers — a driver thread can be
+    // concurrently calling next() → results.take() to pop items. If we
+    // iterated (no remove), we'd race: cleanup releases an item it saw in
+    // iterator, while next() concurrently polls the SAME item, hands it to
+    // a consumer, which later releases via BufferReleasingInputStream.close
+    // — double release → IllegalReferenceCount: refCnt 0 decrement 1.
+    // poll() makes the take atomic, so cleanup either gets it (consumer
+    // doesn't) or doesn't (consumer owns and releases).
+    var result = results.poll()
+    while (result != null) {
       result match {
         case SuccessFetchResult(blockId, mapIndex, address, _, buf, _) =>
           if (address != blockManager.blockManagerId) {
@@ -245,6 +323,7 @@ final class RapidsShuffleBlockFetcherIterator(
           buf.release()
         case _ =>
       }
+      result = results.poll()
     }
     shuffleFilesSet.foreach { file =>
       if (!file.delete()) {
@@ -256,8 +335,17 @@ final class RapidsShuffleBlockFetcherIterator(
   private[this] def sendRequest(req: FetchRequest): Unit = {
     logDebug("Sending request for %d blocks (%s) from %s".format(
       req.blocks.size, Utils.bytesToString(req.size), req.address.hostPort))
-    bytesInFlight += req.size
-    reqsInFlight += 1
+    adjustBytesInFlight(req.size, "sendRequest",
+      s"addr=${req.address.host}:${req.address.port} blocks=${req.blocks.size}")
+    adjustReqsInFlight(1, "sendRequest", s"addr=${req.address.host}:${req.address.port}")
+    val reqSendNs = System.nanoTime()
+    val reqNumBlocks = req.blocks.size
+    val reqBytes = req.size
+    val reqIsRess = isRessAddress(req.address)
+    val reqIsLocalRess = isLocalRessAddress(req.address)
+    val reqHost = req.address.host
+    val blockIds = req.blocks.map(_.blockId.toString)
+    val address = req.address
 
     // so we can look up the block info of each blockID
     val infoMap = req.blocks.map {
@@ -265,8 +353,6 @@ final class RapidsShuffleBlockFetcherIterator(
     }.toMap
     val remainingBlocks = new HashSet[String]() ++= infoMap.keys
     val deferredBlocks = new ArrayBuffer[String]()
-    val blockIds = req.blocks.map(_.blockId.toString)
-    val address = req.address
 
     @inline def enqueueDeferredFetchRequestIfNecessary(): Unit = {
       if (remainingBlocks.isEmpty && deferredBlocks.nonEmpty) {
@@ -293,6 +379,14 @@ final class RapidsShuffleBlockFetcherIterator(
             results.put(new SuccessFetchResult(BlockId(blockId), infoMap(blockId)._2,
               address, infoMap(blockId)._1, buf, remainingBlocks.isEmpty))
             logDebug("remainingBlocks: " + remainingBlocks)
+            if (remainingBlocks.isEmpty && reqIsRess) {
+              val reqMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                System.nanoTime() - reqSendNs)
+              val source = if (reqIsLocalRess) "local" else "remote"
+              logInfo(s"[RESS] fetch-req source=$source host=$reqHost blocks=$reqNumBlocks " +
+                s"bytes=$reqBytes ms=$reqMs stage=${context.stageId()} " +
+                s"partition=${context.partitionId()} task=${context.taskAttemptId()}")
+            }
             enqueueDeferredFetchRequestIfNecessary()
           }
         }
@@ -406,7 +500,11 @@ final class RapidsShuffleBlockFetcherIterator(
         numBlocksToFetch += mergedBlockInfos.size
         localBlocks ++= mergedBlockInfos.map(info => (info.blockId, info.mapIndex))
         localBlockBytes += mergedBlockInfos.map(_.size).sum
-      } else if (blockManager.hostLocalDirManager.isDefined &&
+      } else if (!forceRemoteFetch &&
+        // A RESS address is served over the network only: RESS answers GetLocalDirsForExecutors
+        // with no dirs, so a host-local read of it would never complete.
+        !isRessAddress(address) &&
+        blockManager.hostLocalDirManager.isDefined &&
         address.host == blockManager.blockManagerId.host &&
         // When MultithreadedShuffleBufferCatalog is enabled, we skip host-local optimization
         // and treat these blocks as remote. This is because each executor has its own catalog
@@ -429,26 +527,49 @@ final class RapidsShuffleBlockFetcherIterator(
         logDebug(s"Collected remote fetch requests for $address in $timeCost ms")
       }
     }
-    val (remoteBlockBytes, numRemoteBlocks) =
-      collectedRemoteRequests.foldLeft((0L, 0))((x, y) => (x._1 + y.size, x._2 + y.blocks.size))
+    val (remoteBlockBytes, numRemoteResults, logicalRemoteBlocks) =
+      collectedRemoteRequests.foldLeft((0L, 0, 0)) { (x, y) =>
+        (x._1 + y.size, x._2 + y.resultCount, x._3 + y.blocks.size)
+      }
+    val ressLocalRequests = collectedRemoteRequests.filter(req => isLocalRessAddress(req.address))
+    val ressRemoteRequests =
+      collectedRemoteRequests.filter(req => isRessAddress(req.address) &&
+        !isLocalRessAddress(req.address))
+    val ressLocalBlockBytes = ressLocalRequests.map(_.size).sum
+    val ressRemoteBlockBytes = ressRemoteRequests.map(_.size).sum
+    val numRessLocalBlocks = ressLocalRequests.map(_.resultCount).sum
+    val numRessRemoteBlocks = ressRemoteRequests.map(_.resultCount).sum
+    val logicalRessLocalBlocks = ressLocalRequests.map(_.blocks.size).sum
+    val logicalRessRemoteBlocks = ressRemoteRequests.map(_.blocks.size).sum
+    val nonRessRemoteBlockBytes = remoteBlockBytes - ressLocalBlockBytes - ressRemoteBlockBytes
+    val numNonRessRemoteBlocks = numRemoteResults - numRessLocalBlocks - numRessRemoteBlocks
     val totalBytes = localBlockBytes + remoteBlockBytes + hostLocalBlockBytes +
       pushMergedLocalBlockBytes
     val blocksToFetchCurrentIteration = numBlocksToFetch - prevNumBlocksToFetch
     assert(blocksToFetchCurrentIteration == localBlocks.size +
-      numHostLocalBlocks + numRemoteBlocks + pushMergedLocalBlocks.size,
+      numHostLocalBlocks + numRemoteResults + pushMergedLocalBlocks.size,
         s"The number of non-empty blocks $blocksToFetchCurrentIteration doesn't equal to the sum " +
         s"of the number of local blocks ${localBlocks.size} + " +
         s"the number of host-local blocks ${numHostLocalBlocks} " +
         s"the number of push-merged-local blocks ${pushMergedLocalBlocks.size} " +
-        s"+ the number of remote blocks ${numRemoteBlocks} ")
+        s"+ the number of remote fetch results ${numRemoteResults} ")
     logInfo(s"Getting $blocksToFetchCurrentIteration " +
       s"(${Utils.bytesToString(totalBytes)}) non-empty blocks including " +
       s"${localBlocks.size} (${Utils.bytesToString(localBlockBytes)}) local and " +
       s"${numHostLocalBlocks} (${Utils.bytesToString(hostLocalBlockBytes)}) " +
       s"host-local and ${pushMergedLocalBlocks.size} " +
       s"(${Utils.bytesToString(pushMergedLocalBlockBytes)}) " +
-      s"push-merged-local and $numRemoteBlocks (${Utils.bytesToString(remoteBlockBytes)}) " +
-      s"remote blocks")
+      s"push-merged-local and $numRemoteResults " +
+      s"(${Utils.bytesToString(remoteBlockBytes)}) remote fetch results " +
+      s"(logicalRemoteBlocks=$logicalRemoteBlocks); remote split: " +
+      s"ressLocal=$numRessLocalBlocks/$logicalRessLocalBlocks(fetch/logical) " +
+      s"(${Utils.bytesToString(ressLocalBlockBytes)}) " +
+      s"in ${ressLocalRequests.size} reqs, " +
+      s"ressRemote=$numRessRemoteBlocks/$logicalRessRemoteBlocks(fetch/logical) " +
+      s"(${Utils.bytesToString(ressRemoteBlockBytes)}) " +
+      s"in ${ressRemoteRequests.size} reqs, " +
+      s"otherRemote=$numNonRessRemoteBlocks " +
+      s"(${Utils.bytesToString(nonRessRemoteBlockBytes)})")
     this.hostLocalBlocks ++= hostLocalBlocksByExecutor.values
       .flatMap { infos => infos.map(info => (info._1, info._3)) }
     collectedRemoteRequests
@@ -463,6 +584,20 @@ final class RapidsShuffleBlockFetcherIterator(
     FetchRequest(address, blocks, forMergedMetas)
   }
 
+  /**
+   * True when a request would carry several blocks to a RESS address.
+   *
+   * That combination returns a result for one block only. Measured on one cluster run:
+   * a request of two blocks totalling 76,082,589 bytes
+   * was answered by a single result for `shuffle_1_3_398` worth 2,865,885, stranding 73,216,704 --
+   * the exact `bytesInFlight` its stall report showed. The missing result also leaves
+   * `numBlocksProcessed` permanently below the `resultCount` the request contributed, so the
+   * consumer waits on `results` forever. Single-block requests balance, so the split below keeps
+   * the accounting exact.
+   */
+  private def isMultiBlockRessRequest(req: FetchRequest): Boolean =
+    isRessAddress(req.address) && !req.forMergedMetas && req.blocks.size > 1
+
   private def createFetchRequests(
       curBlocks: collection.Seq[FetchBlockInfo],
       address: BlockManagerId,
@@ -471,19 +606,32 @@ final class RapidsShuffleBlockFetcherIterator(
       enableBatchFetch: Boolean,
       forMergedMetas: Boolean = false): ArrayBuffer[FetchBlockInfo] = {
     val mergedBlocks = mergeContinuousShuffleBlockIdsIfNeeded(curBlocks, enableBatchFetch)
-    numBlocksToFetch += mergedBlocks.size
     val retBlocks = new ArrayBuffer[FetchBlockInfo]
+    def addFetchRequest(blocks: collection.Seq[FetchBlockInfo]): Unit = {
+      val req = createFetchRequest(blocks, address, forMergedMetas)
+      if (isMultiBlockRessRequest(req)) {
+        logDebug(s"[RESS] splitting a ${req.blocks.size}-block request of " +
+          s"${req.size} bytes to ${address.host}:${address.port} into one request per block")
+        req.blocks.foreach { block =>
+          val single = createFetchRequest(Seq(block), address, forMergedMetas)
+          collectedRemoteRequests += single
+          numBlocksToFetch += single.resultCount
+        }
+      } else {
+        collectedRemoteRequests += req
+        numBlocksToFetch += req.resultCount
+      }
+    }
     if (mergedBlocks.length <= maxBlocksInFlightPerAddress) {
-      collectedRemoteRequests += createFetchRequest(mergedBlocks, address, forMergedMetas)
+      addFetchRequest(mergedBlocks)
     } else {
       mergedBlocks.grouped(maxBlocksInFlightPerAddress).foreach { blocks =>
         if (blocks.length == maxBlocksInFlightPerAddress || isLast) {
-          collectedRemoteRequests += createFetchRequest(blocks, address, forMergedMetas)
+          addFetchRequest(blocks)
         } else {
           // The last group does not exceed `maxBlocksInFlightPerAddress`. Put it back
           // to `curBlocks`.
           retBlocks ++= blocks
-          numBlocksToFetch -= blocks.size
         }
       }
     }
@@ -689,6 +837,7 @@ final class RapidsShuffleBlockFetcherIterator(
   }
 
   private[this] def initialize(): Unit = {
+    val initStartNs = System.nanoTime()
     // Add a task completion callback (called in both success case and failure case) to cleanup.
     context.addTaskCompletionListener(onCompleteCallback)
     // Local blocks to fetch, excluding zero-sized blocks.
@@ -698,8 +847,10 @@ final class RapidsShuffleBlockFetcherIterator(
     val pushMergedLocalBlocks = mutable.LinkedHashSet[BlockId]()
     // Partition blocks by the different fetch modes: local, host-local, push-merged-local and
     // remote blocks.
+    val partStartNs = System.nanoTime()
     val remoteRequests = partitionBlocksByFetchMode(
       blocksByAddress, localBlocks, hostLocalBlocksByExecutor, pushMergedLocalBlocks)
+    val partMs = (System.nanoTime() - partStartNs) / 1000000L
     // Add the remote requests into our queue in a random order
     fetchRequests ++= Utils.randomize(remoteRequests)
     assert ((0 == reqsInFlight) == (0 == bytesInFlight),
@@ -707,10 +858,22 @@ final class RapidsShuffleBlockFetcherIterator(
       ", expected bytesInFlight = 0 but found bytesInFlight = " + bytesInFlight)
 
     // Send out initial requests for blocks, up to our maxBytesInFlight
+    val sendStartNs = System.nanoTime()
     fetchUpToMaxBytes()
+    val sendMs = (System.nanoTime() - sendStartNs) / 1000000L
 
     val numDeferredRequest = deferredFetchRequests.values.map(_.size).sum
     val numFetches = remoteRequests.size - fetchRequests.size - numDeferredRequest
+    val totalRemoteBytes = remoteRequests.map(_.size).sum
+    logDebug(s"[RESS] iter-init taskId=${context.taskAttemptId()} " +
+      s"stage=${context.stageId()} part=${context.partitionId()} " +
+      s"plannedRemoteReqs=${remoteRequests.size} remoteBytes=$totalRemoteBytes " +
+      s"localBlocks=${localBlocks.size} hostLocalExecs=${hostLocalBlocksByExecutor.size} " +
+      s"partitionMs=$partMs sendMs=$sendMs " +
+      s"initElapsedMs=${(System.nanoTime() - initStartNs) / 1000000L} " +
+      s"sentNow=$numFetches stillQueued=${fetchRequests.size} deferred=$numDeferredRequest " +
+      s"maxBytesInFlight=$maxBytesInFlight maxReqsInFlight=$maxReqsInFlight " +
+      s"maxBlocksInFlightPerAddress=$maxBlocksInFlightPerAddress")
     logInfo(s"Started $numFetches remote fetches in ${Utils.getUsedTimeNs(startTimeNs)}" +
       (if (numDeferredRequest > 0 ) s", deferred $numDeferredRequest requests" else ""))
 
@@ -742,6 +905,11 @@ final class RapidsShuffleBlockFetcherIterator(
    * Throws a FetchFailedException if the next block could not be fetched.
    */
   override def next(): (BlockId, InputStream) = {
+    val (blockId, inputStream, _) = nextWithSize()
+    (blockId, inputStream)
+  }
+
+  private[spark] def nextWithSize(): (BlockId, InputStream, Long) = {
     if (!hasNext) {
       // from SparkCoreErrors
       throw new NoSuchElementException()
@@ -760,7 +928,25 @@ final class RapidsShuffleBlockFetcherIterator(
     // For local shuffle block, throw FailureFetchResult for the first IOException.
     while (result == null) {
       val startFetchWait = System.nanoTime()
-      result = results.take()
+      // Tagged on every blocking pull so it's obvious in nsys when the task thread
+      // is parked on netty (vs. on the rapids limiter — see Limiter:rapids:reject).
+      //
+      // Polled rather than take(): a block counted in numBlocksToFetch whose result is never
+      // enqueued parks this thread for the life of the job. Measured on that run, where
+      // a request carrying two blocks was answered for one of them and 14 tasks across 7
+      // executors stopped progressing in stage 7 with no error on either side. Polling does not
+      // bound the wait; it reports the accounting every interval so the next occurrence names
+      // itself rather than being inferred.
+      result = NvtxRegistry.FETCH_NETTY_WAIT {
+        var polled: FetchResult = null
+        while (polled == null) {
+          polled = results.poll(fetchStallReportMs, TimeUnit.MILLISECONDS)
+          if (polled == null) {
+            reportFetchStall(System.nanoTime() - startFetchWait)
+          }
+        }
+        polled
+      }
       val fetchWaitTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startFetchWait)
       shuffleMetrics.incFetchWaitTime(fetchWaitTime)
 
@@ -779,13 +965,13 @@ final class RapidsShuffleBlockFetcherIterator(
                 shuffleMetrics.incRemoteBytesReadToDisk(buf.size)
               }
               shuffleMetrics.incRemoteBlocksFetched(1)
-              bytesInFlight -= size
+              adjustBytesInFlight(-size, "success", s"block=$blockId mapIndex=$mapIndex " +
+                s"addr=${address.host}:${address.port} bufBytes=${buf.size()}")
             }
           }
           if (isNetworkReqDone) {
-            reqsInFlight -= 1
+            adjustReqsInFlight(-1, "networkReqDone", s"block=$blockId")
             resetNettyOOMFlagIfPossible(maxReqSizeShuffleToMem)
-            logDebug(RapidsShuffleBlockFetcherIterator.REQUESTS_IN_FLIGHT_PREFIX + reqsInFlight)
           }
 
           if (buf.size == 0) {
@@ -805,6 +991,14 @@ final class RapidsShuffleBlockFetcherIterator(
             val msg = s"Received a zero-size buffer for block $blockId from $address " +
               s"(expectedApproxSize = $size, isNetworkReqDone=$isNetworkReqDone)"
             throwFetchFailedException(blockId, mapIndex, address, new IOException(msg))
+          }
+          if (isRessAddress(address)) {
+            val source = if (isLocalRessAddress(address)) "local" else "remote"
+            logInfo(s"[RESS_PROTO] fetch iterator got source=$source " +
+              s"host=${address.host}:${address.port} block=$blockId mapIndex=$mapIndex " +
+              s"size=${buf.size()} expectedSize=$size waitMs=$fetchWaitTime " +
+              s"networkDone=$isNetworkReqDone stage=${context.stageId()} " +
+              s"partition=${context.partitionId()} task=${context.taskAttemptId()}")
           }
 
           val in = try {
@@ -918,10 +1112,10 @@ final class RapidsShuffleBlockFetcherIterator(
         case DeferFetchRequestResult(request) =>
           val address = request.address
           numBlocksInFlightPerAddress(address) =
-            numBlocksInFlightPerAddress(address) - request.blocks.size
-          bytesInFlight -= request.size
-          reqsInFlight -= 1
-          logDebug(RapidsShuffleBlockFetcherIterator.REQUESTS_IN_FLIGHT_PREFIX + reqsInFlight)
+            numBlocksInFlightPerAddress(address) - request.resultCount
+          adjustBytesInFlight(-request.size, "defer",
+            s"addr=${address.host}:${address.port} blocks=${request.blocks.size}")
+          adjustReqsInFlight(-1, "defer", s"addr=${address.host}:${address.port}")
           val defReqQueue =
             deferredFetchRequests.getOrElseUpdate(address, new Queue[FetchRequest]())
           defReqQueue.enqueue(request)
@@ -937,11 +1131,11 @@ final class RapidsShuffleBlockFetcherIterator(
           //    In this case, the blockId is ShuffleBlockId.
           if (pushBasedFetchHelper.isRemotePushMergedBlockAddress(address)) {
             numBlocksInFlightPerAddress(address) = numBlocksInFlightPerAddress(address) - 1
-            bytesInFlight -= size
+            adjustBytesInFlight(-size, "pushMergedFallback", s"block=$blockId " +
+              s"addr=${address.host}:${address.port}")
           }
           if (isNetworkReqDone) {
-            reqsInFlight -= 1
-            logDebug(RapidsShuffleBlockFetcherIterator.REQUESTS_IN_FLIGHT_PREFIX + reqsInFlight)
+            adjustReqsInFlight(-1, "pushMergedFallbackDone", s"block=$blockId")
           }
           pushBasedFetchHelper.initiateFallbackFetchForPushMergedBlock(blockId, address)
           // Set result to null to trigger another iteration of the while loop to get either
@@ -1014,7 +1208,8 @@ final class RapidsShuffleBlockFetcherIterator(
     }
 
     val currentResult = result.asInstanceOf[SuccessFetchResult]
-    (currentResult.blockId,
+    if (isRessAddress(currentResult.address)) NvtxRegistry.RESS_FETCH_BLOCK.push()
+    val ret = (currentResult.blockId,
       new RapidsBufferReleasingInputStream(
         input,
         this,
@@ -1024,7 +1219,10 @@ final class RapidsShuffleBlockFetcherIterator(
         currentResult.address,
         detectCorrupt && streamCompressedOrEncrypted,
         currentResult.isNetworkReqDone,
-        Option(checkedIn)))
+        Option(checkedIn)),
+      math.max(currentResult.size, currentResult.buf.size()))
+    if (isRessAddress(currentResult.address)) NvtxRegistry.RESS_FETCH_BLOCK.pop()
+    ret
   }
 
   /**
@@ -1118,8 +1316,11 @@ final class RapidsShuffleBlockFetcherIterator(
         while (isRemoteBlockFetchable(defReqQueue) &&
             !isRemoteAddressMaxedOut(remoteAddress, defReqQueue.front)) {
           val request = defReqQueue.dequeue()
-          logDebug(s"Processing deferred fetch request for $remoteAddress with "
-            + s"${request.blocks.length} blocks")
+          logDebug(s"[RESS] defer-undefer addr=${remoteAddress.host} " +
+            s"blocks=${request.blocks.length} fetchResults=${request.resultCount} " +
+            s"bytes=${request.size} " +
+            s"inFlightToAddr=${numBlocksInFlightPerAddress.getOrElse(remoteAddress, 0)} " +
+            s"reqsInFlight=$reqsInFlight bytesInFlight=$bytesInFlight")
           send(remoteAddress, request)
           if (defReqQueue.isEmpty) {
             deferredFetchRequests -= remoteAddress
@@ -1133,28 +1334,75 @@ final class RapidsShuffleBlockFetcherIterator(
       val request = fetchRequests.dequeue()
       val remoteAddress = request.address
       if (isRemoteAddressMaxedOut(remoteAddress, request)) {
-        logDebug(s"Deferring fetch request for $remoteAddress with ${request.blocks.size} blocks")
-        val defReqQueue = deferredFetchRequests.getOrElse(remoteAddress, new Queue[FetchRequest]())
-        defReqQueue.enqueue(request)
-        deferredFetchRequests(remoteAddress) = defReqQueue
+        logDebug(s"[RESS] defer-perAddr addr=${remoteAddress.host} " +
+          s"blocks=${request.blocks.size} fetchResults=${request.resultCount} " +
+          s"bytes=${request.size} " +
+          s"inFlightToAddr=${numBlocksInFlightPerAddress.getOrElse(remoteAddress, 0)} " +
+          s"max=$maxBlocksInFlightPerAddress")
+        NvtxRegistry.FETCH_SPARK_DEFER {
+          val defReqQueue =
+            deferredFetchRequests.getOrElse(remoteAddress, new Queue[FetchRequest]())
+          defReqQueue.enqueue(request)
+          deferredFetchRequests(remoteAddress) = defReqQueue
+        }
       } else {
         send(remoteAddress, request)
       }
     }
+    // The while-loop above also exits when isRemoteBlockFetchable returns false
+    // because bytesInFlight + nextReq.size > maxBytesInFlight (Spark's reducer
+    // maxSizeInFlight cap). Emit a marker so the wall-clock cost of that throttle
+    // is visible alongside Fetch:netty:wait.
+    if (fetchRequests.nonEmpty && bytesInFlight > 0 &&
+        bytesInFlight + fetchRequests.front.size > maxBytesInFlight) {
+      NvtxRegistry.FETCH_SPARK_DEFER { () }
+      logInfo(s"[RESS] bytes-cap-stall queueDepth=${fetchRequests.size} " +
+        s"nextReqBytes=${fetchRequests.front.size} bytesInFlight=$bytesInFlight " +
+        s"maxBytesInFlight=$maxBytesInFlight reqsInFlight=$reqsInFlight " +
+        s"maxReqsInFlight=$maxReqsInFlight")
+    } else if (fetchRequests.nonEmpty && reqsInFlight + 1 > maxReqsInFlight) {
+      logInfo(s"[RESS] reqs-cap-stall queueDepth=${fetchRequests.size} " +
+        s"reqsInFlight=$reqsInFlight maxReqsInFlight=$maxReqsInFlight")
+    }
 
     def send(remoteAddress: BlockManagerId, request: FetchRequest): Unit = {
-      if (request.forMergedMetas) {
-        pushBasedFetchHelper.sendFetchMergedStatusRequest(request)
+      // Requests built in createFetchRequests are already split, but the deferred queue is fed
+      // by enqueueDeferredFetchRequestIfNecessary, which rebuilds a multi-block FetchRequest from
+      // the blocks a Netty OOM deferred, so split here too -- this is the one point every request
+      // passes through on its way out.
+      //
+      // Safe for the counters: resultCount is blocks.size, so N
+      // single-block requests contribute the same total to numBlocksInFlightPerAddress, and
+      // numBlocksToFetch is not touched on this path (the blocks were counted when the
+      // original request was created).
+      val toSend = if (isMultiBlockRessRequest(request)) {
+        logDebug(s"[RESS] splitting a deferred ${request.blocks.size}-block request of " +
+          s"${request.size} bytes to ${remoteAddress.host}:${remoteAddress.port}")
+        request.blocks.map(b => createFetchRequest(Seq(b), remoteAddress, request.forMergedMetas))
       } else {
-        sendRequest(request)
+        Seq(request)
       }
-      numBlocksInFlightPerAddress(remoteAddress) =
-        numBlocksInFlightPerAddress.getOrElse(remoteAddress, 0) + request.blocks.size
+      toSend.foreach { req =>
+        if (req.forMergedMetas) {
+          pushBasedFetchHelper.sendFetchMergedStatusRequest(req)
+        } else {
+          sendRequest(req)
+        }
+        numBlocksInFlightPerAddress(remoteAddress) =
+          numBlocksInFlightPerAddress.getOrElse(remoteAddress, 0) + req.resultCount
+      }
     }
 
     def isRemoteBlockFetchable(fetchReqQueue: Queue[FetchRequest]): Boolean = {
+      // `reqsInFlight == 0` is a forward-progress guarantee, not a throttling decision: with
+      // nothing in flight no result can arrive, so no later call reopens the gate. It is a
+      // backstop only -- it does not repair byte accounting, and on that run it did not
+      // prevent the stall, because a request whose result never arrives also leaves
+      // numBlocksProcessed permanently below numBlocksToFetch. The defect that caused that is
+      // fixed by splitting multi-block RESS requests; this guard remains so a
+      // future accounting error degrades throughput instead of stopping the job.
       fetchReqQueue.nonEmpty &&
-        (bytesInFlight == 0 ||
+        (bytesInFlight == 0 || reqsInFlight == 0 ||
           (reqsInFlight + 1 <= maxReqsInFlight &&
             bytesInFlight + fetchReqQueue.front.size <= maxBytesInFlight))
     }
@@ -1162,7 +1410,7 @@ final class RapidsShuffleBlockFetcherIterator(
     // Checks if sending a new fetch request will exceed the max no. of blocks being fetched from a
     // given remote address.
     def isRemoteAddressMaxedOut(remoteAddress: BlockManagerId, request: FetchRequest): Boolean = {
-      numBlocksInFlightPerAddress.getOrElse(remoteAddress, 0) + request.blocks.size >
+      numBlocksInFlightPerAddress.getOrElse(remoteAddress, 0) + request.resultCount >
         maxBlocksInFlightPerAddress
     }
   }
@@ -1373,7 +1621,6 @@ private class RapidsShuffleFetchCompletionListener(var data: RapidsShuffleBlockF
 }
 
 object RapidsShuffleBlockFetcherIterator {
-  private final val REQUESTS_IN_FLIGHT_PREFIX = "Number of requests in flight "
 
   /**
    * A flag which indicates whether the Netty OOM error has raised during shuffle.
@@ -1382,6 +1629,8 @@ object RapidsShuffleBlockFetcherIterator {
    * complete fetch request).
    */
   val isNettyOOMOnShuffle = new AtomicBoolean(false)
+
+  private[storage] val RESS_SERVICE_EXECUTOR_ID = "ress-service"
 
   def resetNettyOOMFlagIfPossible(freeMemoryLowerBound: Long): Unit = {
     if (isNettyOOMOnShuffle.get() && NettyUtils.freeDirectMemory() >= freeMemoryLowerBound) {
@@ -1493,6 +1742,7 @@ object RapidsShuffleBlockFetcherIterator {
       blocks: collection.Seq[FetchBlockInfo],
       forMergedMetas: Boolean = false) {
     val size = blocks.map(_.size).sum
+    val resultCount: Int = blocks.size
   }
 
   /**
@@ -1617,14 +1867,17 @@ object RapidsShuffleBlockFetcherIterator {
       blocksByAddress: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])],
       serializerManager: SerializerManager,
       readMetrics: ShuffleReadMetricsReporter,
-      fetchContinuousBlocksInBatch: Boolean): RapidsShuffleBlockFetcherIterator = {
+      fetchContinuousBlocksInBatch: Boolean,
+      streamWrapper: (BlockId, InputStream) => InputStream = null,
+      forceRemoteFetch: Boolean = false)
+      : RapidsShuffleBlockFetcherIterator = {
     new RapidsShuffleBlockFetcherIterator(
       context,
       blockManager.blockStoreClient,
       blockManager,
       sparkEnv.mapOutputTracker,
       blocksByAddress,
-      serializerManager.wrapStream,
+      if (streamWrapper != null) streamWrapper else serializerManager.wrapStream,
       // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
       sparkEnv.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024, // 48mb default per task
       sparkEnv.conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT), //Int.MaxValue by default
@@ -1636,6 +1889,7 @@ object RapidsShuffleBlockFetcherIterator {
       sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
       sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
       readMetrics,
-      fetchContinuousBlocksInBatch)
+      fetchContinuousBlocksInBatch,
+      forceRemoteFetch)
   }
 }

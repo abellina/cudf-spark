@@ -401,6 +401,10 @@ object GpuDeviceManager extends Logging {
       case c if "async".equalsIgnoreCase(c) =>
         features.foreach(_ += "ASYNC")
         RmmAllocationMode.CUDA_ASYNC
+      case c if "async-ipc".equalsIgnoreCase(c) =>
+        // Async pool with POSIX-fd handle so the pool is IPC-exportable for RESS.
+        features.foreach(_ += "ASYNC-IPC")
+        RmmAllocationMode.CUDA_ASYNC_POSIX_FD
       case c if "none".equalsIgnoreCase(c) =>
         // Pooling is disabled.
         RmmAllocationMode.CUDA_DEFAULT
@@ -410,7 +414,7 @@ object GpuDeviceManager extends Logging {
 
     if (conf.isUvmEnabled) {
       // Enable managed memory only if async allocator is not used.
-      if ((init & RmmAllocationMode.CUDA_ASYNC) == 0) {
+      if ((init & (RmmAllocationMode.CUDA_ASYNC | RmmAllocationMode.CUDA_ASYNC_POSIX_FD)) == 0) {
         features.foreach(_ += "UVM")
         init = init | RmmAllocationMode.CUDA_MANAGED_MEMORY
       } else {
@@ -467,14 +471,21 @@ object GpuDeviceManager extends Logging {
       }
 
       Cuda.setDevice(gpuId)
+      if ((init & RmmAllocationMode.CUDA_ASYNC_POSIX_FD) != 0 &&
+          !Cuda.isMemPoolPosixFdSupported) {
+        throw new IllegalStateException("RMM pool async-ipc needs a CUDA memory pool that " +
+          s"can be exported as a POSIX file descriptor, which GPU $gpuId does not support")
+      }
       try {
         poolSizeLimit = poolAllocation
         Rmm.initialize(init, logConf, poolAllocation)
       } catch {
-        case firstEx: CudfException if ((init & RmmAllocationMode.CUDA_ASYNC) != 0) => {
+        case firstEx: CudfException if ((init & (RmmAllocationMode.CUDA_ASYNC |
+            RmmAllocationMode.CUDA_ASYNC_POSIX_FD)) != 0) => {
           logWarning("Failed to initialize RMM with ASYNC allocator. " +
             "Initializing with ARENA allocator as a fallback option.")
-          init = init & (~RmmAllocationMode.CUDA_ASYNC) | RmmAllocationMode.ARENA
+          init = init & (~(RmmAllocationMode.CUDA_ASYNC |
+            RmmAllocationMode.CUDA_ASYNC_POSIX_FD)) | RmmAllocationMode.ARENA
           try {
             Rmm.initialize(init, logConf, poolAllocation)
           } catch {

@@ -39,6 +39,7 @@ sealed abstract class GpuSinglePartitioningBase extends GpuExpression with ShimE
    * temporary value.
    */
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
+    val isLast = GpuColumnVector.isTaggedAsFinalBatch(batch)
     if (batch.numCols == 0) {
       Array(batch).zipWithIndex
     } else {
@@ -47,7 +48,8 @@ sealed abstract class GpuSinglePartitioningBase extends GpuExpression with ShimE
       sliceInternalGpuOrCpuAndClose(
         batch.numRows,
         Array(0),
-        GpuColumnVector.extractColumns(batch))
+        GpuColumnVector.extractColumns(batch),
+        isLast)
     }
   }
 

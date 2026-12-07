@@ -16,3 +16,4 @@ org/apache/spark/sql/execution/datasources/parquet/ShimCurrentBatchIterator*
 org/apache/spark/sql/rapids/AdaptiveSparkPlanHelperShim*
 org/apache/spark/sql/rapids/ExecutionPlanCaptureCallback*
 rapids/*.py
+com/nvidia/spark/rapids/ress/*

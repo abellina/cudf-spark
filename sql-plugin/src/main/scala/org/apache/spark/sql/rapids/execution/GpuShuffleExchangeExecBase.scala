@@ -198,11 +198,22 @@ abstract class GpuShuffleExchangeExecBase(
     }
   }
 
+  // The RESS handoff reader returns GPU ColumnarBatches. With
+  // spark.rapids.ress.reader.defaultApi the read side is serialized (KudoSerializedTableColumn)
+  // and is coalesced by GpuShuffleCoalesceExec instead.
+  private lazy val useRessHandoffReader = {
+    val handoff = gpuOutputPartitioning match {
+      case gpuPartitioning: GpuPartitioning => gpuPartitioning.usesRessHandoff
+      case _ => false
+    }
+    handoff && !RapidsConf.RESS_READER_DEFAULT_API.get(child.conf)
+  }
+
   // Shuffle produces a lot of small output batches that should be coalesced together.
   // This coalesce occurs on the GPU and should always be done when using RAPIDS shuffle,
-  // when it is under UCX mode.
+  // when it is under UCX mode, or the RESS handoff reader.
   // Normal shuffle performs the coalesce on the CPU to optimize the transfers to the GPU.
-  override def coalesceAfter: Boolean = useGPUShuffle
+  override def coalesceAfter: Boolean = useGPUShuffle || useRessHandoffReader
 
   private lazy val writeMetrics =
     SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sparkContext)
@@ -385,6 +396,47 @@ object GpuShuffleExchangeExecBase {
     "rapidsThreadedReaderLimiterPendingBlockCount"
   val METRIC_DESC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT =
     "threaded reader number of blocks deferred due to limiter being full"
+  val METRIC_RESS_READER_POP_FETCH_TIME = "rapidsRessReaderPopFetchTime"
+  val METRIC_DESC_RESS_READER_POP_FETCH_TIME =
+    "RESS reader time draining fetched streams and preparing deserialization"
+  val METRIC_RESS_READER_FETCH_PREP_TIME = "rapidsRessReaderFetchPrepTime"
+  val METRIC_DESC_RESS_READER_FETCH_PREP_TIME =
+    "RESS reader pop-fetch time excluding fetcherIterator.next"
+  val METRIC_RESS_FETCH_COMPRESSED_READ_TIME = "rapidsRessFetchCompressedReadTime"
+  val METRIC_DESC_RESS_FETCH_COMPRESSED_READ_TIME =
+    "RESS fetch time reading compressed block payloads"
+  val METRIC_RESS_FETCH_INFLATE_TIME = "rapidsRessFetchInflateTime"
+  val METRIC_DESC_RESS_FETCH_INFLATE_TIME =
+    "RESS fetch time inflating compressed block payloads"
+  val METRIC_RESS_FETCH_INFLATE_TASK_TIME = "rapidsRessFetchInflateTaskTime"
+  val METRIC_DESC_RESS_FETCH_INFLATE_TASK_TIME =
+    "RESS fetch wall time spent decoding fetch payloads"
+  val METRIC_RESS_FETCH_INFLATE_ALLOC_TIME = "rapidsRessFetchInflateAllocTime"
+  val METRIC_DESC_RESS_FETCH_INFLATE_ALLOC_TIME =
+    "RESS fetch time allocating compressed and raw fetch buffers"
+  val METRIC_RESS_FETCH_QUEUE_PUT_TIME = "rapidsRessFetchQueuePutTime"
+  val METRIC_DESC_RESS_FETCH_QUEUE_PUT_TIME =
+    "RESS fetch async queue put time; zero for the synchronous decoder"
+  val METRIC_RESS_FETCH_QUEUE_TAKE_TIME = "rapidsRessFetchQueueTakeTime"
+  val METRIC_DESC_RESS_FETCH_QUEUE_TAKE_TIME =
+    "RESS fetch async queue take wait time; zero for the synchronous decoder"
+  val METRIC_RESS_FETCH_COMPRESSED_BYTES = "rapidsRessFetchCompressedBytes"
+  val METRIC_DESC_RESS_FETCH_COMPRESSED_BYTES =
+    "RESS fetch compressed bytes read before executor-side inflate"
+  val METRIC_RESS_FETCH_RAW_BYTES = "rapidsRessFetchRawBytes"
+  val METRIC_DESC_RESS_FETCH_RAW_BYTES =
+    "RESS fetch raw bytes produced by executor-side inflate"
+  val METRIC_RESS_FETCH_BLOCKS = "rapidsRessFetchBlocks"
+  val METRIC_DESC_RESS_FETCH_BLOCKS =
+    "RESS fetch compressed blocks processed by executor-side inflate"
+  val METRIC_RESS_FETCH_INFLATE_STREAMS = "rapidsRessFetchInflateStreams"
+  val METRIC_DESC_RESS_FETCH_INFLATE_STREAMS =
+    "RESS fetch streams wrapped for decode"
+  val METRIC_RESS_WRITE_IPC_ACK_TIME = "rapidsRessWriteIpcAckTime"
+  val METRIC_DESC_RESS_WRITE_IPC_ACK_TIME =
+    "RESS write time waiting for the server to acknowledge the IPC handoff. This is the " +
+      "executor's share only: the ack fires once the server has D2H'd and sealed the batch, " +
+      "before it compresses, so compression time is reported by the RESS server and not here"
 
   def createAdditionalExchangeMetrics(gpu: GpuExec): Map[String, GpuMetric] = Map(
     // dataSize and dataReadSize are uncompressed, one is on write and the other on read
@@ -427,7 +479,46 @@ object GpuShuffleExchangeExecBase {
           METRIC_DESC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT),
     METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT ->
         gpu.createMetric(DEBUG_LEVEL,
-          METRIC_DESC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT)
+          METRIC_DESC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT),
+    METRIC_RESS_READER_POP_FETCH_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_READER_POP_FETCH_TIME),
+    METRIC_RESS_READER_FETCH_PREP_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_READER_FETCH_PREP_TIME),
+    METRIC_RESS_FETCH_COMPRESSED_READ_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_COMPRESSED_READ_TIME),
+    METRIC_RESS_FETCH_INFLATE_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_INFLATE_TIME),
+    METRIC_RESS_FETCH_INFLATE_TASK_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_INFLATE_TASK_TIME),
+    METRIC_RESS_FETCH_INFLATE_ALLOC_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_INFLATE_ALLOC_TIME),
+    METRIC_RESS_FETCH_QUEUE_PUT_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_QUEUE_PUT_TIME),
+    METRIC_RESS_FETCH_QUEUE_TAKE_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_QUEUE_TAKE_TIME),
+    METRIC_RESS_FETCH_COMPRESSED_BYTES ->
+        gpu.createSizeMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_COMPRESSED_BYTES),
+    METRIC_RESS_FETCH_RAW_BYTES ->
+        gpu.createSizeMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_RAW_BYTES),
+    METRIC_RESS_FETCH_BLOCKS ->
+        gpu.createMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_BLOCKS),
+    METRIC_RESS_FETCH_INFLATE_STREAMS ->
+        gpu.createMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_FETCH_INFLATE_STREAMS),
+    METRIC_RESS_WRITE_IPC_ACK_TIME ->
+        gpu.createNanoTimingMetric(MODERATE_LEVEL,
+          METRIC_DESC_RESS_WRITE_IPC_ACK_TIME)
   )
 
   def prepareBatchShuffleDependency(

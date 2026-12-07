@@ -16,117 +16,151 @@
 
 package org.apache.spark.sql.rapids
 
-import java.util.concurrent.ConcurrentHashMap
-
-import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.ShuffleCleanupManager
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart,
+  SparkListenerStageCompleted, SparkListenerStageSubmitted}
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 
 /**
- * A SparkListener that triggers shuffle cleanup when a SQL query completes.
+ * SparkListener that triggers RESS shuffle disk cleanup when a SQL execution completes.
  *
- * This listener solves the problem of GC-based shuffle cleanup being unreliable
- * for short-running queries. Instead of waiting for ShuffleDependency objects to be
- * garbage collected, this listener proactively triggers cleanup when a query ends.
+ * On JobStart: extracts the SQL execution ID from job properties and associates the
+ * shuffle IDs (from ShuffleMapStage StageInfo entries) with that execution.
+ * On SQLExecutionEnd: registers those shuffle IDs with ShuffleCleanupManager so that
+ * the executor-side ShuffleCleanupEndpoint (which polls every second) can call
+ * ressPushClient.removeShuffle() to delete the .cdata files.
  *
- * Using SQL execution completion (not job completion) ensures that:
- * 1. All jobs within the query have completed
- * 2. All shuffle data for this query is no longer needed
- * 3. Cleanup is safe and won't affect running tasks
+ * A shuffle whose map stage is still running when its execution ends is registered when that
+ * stage completes instead: the execution can end first (spec 010 T270),
+ * and cleaning up then removes the RESS map state under the running tasks.
  *
- * The flow is:
- * 1. On JobStart: Extract shuffle IDs from stageInfos and associate with SQL execution ID
- * 2. On SQLExecutionEnd: Look up all shuffle IDs for this execution and register for cleanup
- * 3. ShuffleCleanupManager handles the RPC to executors for actual cleanup
- *
- * Note: This file is placed in org.apache.spark.sql.rapids package to access
- * the private[spark] shuffleDepId field in StageInfo.
+ * Note: placed in org.apache.spark.sql.rapids to access private[spark] shuffleDepId on StageInfo.
  */
 class ShuffleCleanupListener extends SparkListener with Logging {
 
-  /**
-   * Maps SQL execution ID to the set of shuffle IDs associated with that execution.
-   * Shuffle IDs are accumulated from all jobs that belong to this SQL execution.
-   */
-  private val executionShuffles = new ConcurrentHashMap[Long, mutable.Set[Int]]()
+  private val tracker = new ShuffleCleanupTracker()
+
+  private def register(ids: Seq[Int]): Unit = {
+    val mgr = ShuffleCleanupManager.get
+    if (mgr != null) ids.foreach(mgr.registerForCleanup)
+  }
 
   override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
-    // Get the SQL execution ID from job properties
     val executionIdOpt = Option(jobStart.properties)
       .flatMap(p => Option(p.getProperty(SQLExecution.EXECUTION_ID_KEY)))
       .flatMap(s => scala.util.Try(s.toLong).toOption)
 
     executionIdOpt.foreach { executionId =>
-      // Extract all shuffle IDs from the stages in this job
-      // StageInfo.shuffleDepId contains the shuffle ID for ShuffleMapStages
-      val shuffleIds = jobStart.stageInfos
-        .flatMap(_.shuffleDepId)
-        .toSet
-
+      val shuffleIds = jobStart.stageInfos.flatMap(_.shuffleDepId).toSet
       if (shuffleIds.nonEmpty) {
-        logDebug(s"Job ${jobStart.jobId} (execution $executionId) started with " +
-          s"${shuffleIds.size} shuffles: ${shuffleIds.mkString(", ")}")
-
-        // Accumulate shuffle IDs for this execution
-        executionShuffles.compute(executionId, (_, existing) => {
-          val set = if (existing == null) mutable.Set[Int]() else existing
-          set ++= shuffleIds
-          set
-        })
+        logInfo(s"[RESS-CLEANUP] job ${jobStart.jobId} (execution $executionId) " +
+          s"has ${shuffleIds.size} shuffle(s): ${shuffleIds.mkString(", ")}")
+        tracker.jobStarted(executionId, shuffleIds)
       }
     }
   }
 
-  override def onOtherEvent(event: SparkListenerEvent): Unit = {
-    event match {
-      case e: SparkListenerSQLExecutionEnd =>
-        onSQLExecutionEnd(e)
-      case _ => // ignore other events
+  override def onStageSubmitted(stageSubmitted: SparkListenerStageSubmitted): Unit = {
+    stageSubmitted.stageInfo.shuffleDepId.foreach(tracker.mapStageSubmitted)
+  }
+
+  override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit = {
+    stageCompleted.stageInfo.shuffleDepId.foreach { shuffleId =>
+      val (ready, wasDeferred) = tracker.mapStageCompletedWithReason(shuffleId)
+      if (ready.nonEmpty) {
+        val why = if (wasDeferred) "deferred shuffle" else "shuffle of an already-ended execution"
+        logInfo(s"[RESS-CLEANUP] map stage ${stageCompleted.stageInfo.stageId} for $why " +
+          s"$shuffleId completed, registering it for cleanup")
+        register(ready)
+      }
     }
+  }
+
+  override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+    case e: SparkListenerSQLExecutionEnd => onSQLExecutionEnd(e)
+    case _ =>
   }
 
   private def onSQLExecutionEnd(event: SparkListenerSQLExecutionEnd): Unit = {
-    val shuffleIds = Option(executionShuffles.remove(event.executionId))
-    shuffleIds.foreach { ids =>
-      if (ids.nonEmpty) {
-        logDebug(s"SQL execution ${event.executionId} ended, triggering cleanup for " +
-          s"${ids.size} shuffle(s): ${ids.mkString(", ")}")
-
-        val cleanupManager = ShuffleCleanupManager.get
-        if (cleanupManager != null) {
-          ids.foreach { shuffleId =>
-            cleanupManager.registerForCleanup(shuffleId)
-          }
-        } else {
-          logDebug("ShuffleCleanupManager not available, skipping cleanup trigger")
-        }
-      }
+    val (ready, deferred) = tracker.executionEndedWithDeferred(event.executionId)
+    if (ready.nonEmpty) {
+      logInfo(s"[RESS-CLEANUP] SQL execution ${event.executionId} ended, registering " +
+        s"${ready.size} shuffle(s) for cleanup: ${ready.mkString(", ")}")
+      register(ready)
+    }
+    if (deferred.nonEmpty) {
+      logInfo(s"[RESS-CLEANUP] SQL execution ${event.executionId} ended with map stages still " +
+        s"running; deferring cleanup of ${deferred.mkString(", ")} until they complete")
     }
   }
 
+  def shutdown(): Unit = register(tracker.drainAll())
+}
+
+/**
+ * Bookkeeping for [[ShuffleCleanupListener]]: which shuffles each SQL execution produced, which
+ * shuffles have a map stage running, and which ended executions are waiting on such a stage.
+ */
+private[rapids] class ShuffleCleanupTracker {
+  private val executionShuffles = mutable.Map[Long, mutable.Set[Int]]()
+  // shuffle id -> map stage attempts submitted and not yet completed
+  private val runningMapStages = mutable.Map[Int, Int]()
+  // shuffles of ended executions whose map stage was still running
+  private val deferred = mutable.Set[Int]()
+  // shuffles of ended executions: a map stage retried later rewrites files, so its completion
+  // registers the shuffle again
+  private val ended = mutable.Set[Int]()
+
+  def jobStarted(executionId: Long, shuffleIds: Set[Int]): Unit = synchronized {
+    executionShuffles.getOrElseUpdate(executionId, mutable.Set[Int]()) ++= shuffleIds
+  }
+
+  def mapStageSubmitted(shuffleId: Int): Unit = synchronized {
+    runningMapStages(shuffleId) = runningMapStages.getOrElse(shuffleId, 0) + 1
+  }
+
+  /** A map stage for `shuffleId` completed; returns the shuffle if it is now ready for cleanup. */
+  def mapStageCompleted(shuffleId: Int): Seq[Int] = mapStageCompletedWithReason(shuffleId)._1
+
   /**
-   * Called during shutdown to cleanup any remaining execution -> shuffle mappings.
+   * A map stage for `shuffleId` completed; returns (the shuffle if it is now ready for cleanup,
+   * whether it was deferred at execution end rather than already registered then).
    */
-  def shutdown(): Unit = {
-    val remainingExecutions = executionShuffles.keySet().asScala.toSeq
-    if (remainingExecutions.nonEmpty) {
-      logInfo(s"Shutdown: ${remainingExecutions.size} executions still have " +
-        s"pending shuffle cleanup")
-      val cleanupManager = ShuffleCleanupManager.get
-      if (cleanupManager != null) {
-        executionShuffles.asScala.foreach { case (executionId, shuffleIds) =>
-          logDebug(s"Shutdown: triggering cleanup for execution $executionId shuffles: " +
-            s"${shuffleIds.mkString(", ")}")
-          shuffleIds.foreach(cleanupManager.registerForCleanup)
-        }
-      }
+  def mapStageCompletedWithReason(shuffleId: Int): (Seq[Int], Boolean) = synchronized {
+    val counted = runningMapStages.get(shuffleId) match {
+      case Some(n) if n > 1 => runningMapStages(shuffleId) = n - 1; true
+      case Some(_) => runningMapStages.remove(shuffleId); true
+      case None => false  // no matching submit
     }
+    if (!counted || runningMapStages.contains(shuffleId)) (Seq.empty, false)
+    else if (deferred.remove(shuffleId)) (Seq(shuffleId), true)
+    else if (ended.contains(shuffleId)) (Seq(shuffleId), false)
+    else (Seq.empty, false)
+  }
+
+  /** The execution ended; returns its shuffles that are ready for cleanup now. */
+  def executionEnded(executionId: Long): Seq[Int] = executionEndedWithDeferred(executionId)._1
+
+  /** The execution ended; returns (ready now, deferred until their map stage completes). */
+  def executionEndedWithDeferred(executionId: Long): (Seq[Int], Seq[Int]) = synchronized {
+    val ids = executionShuffles.remove(executionId).map(_.toSeq).getOrElse(Seq.empty)
+    val (running, ready) = ids.partition(runningMapStages.contains)
+    deferred ++= running
+    ended ++= ids
+    (ready, running)
+  }
+
+  /** Every tracked or deferred shuffle, once (application shutdown). */
+  def drainAll(): Seq[Int] = synchronized {
+    val all = (executionShuffles.values.flatten ++ deferred).toSet.toSeq
     executionShuffles.clear()
+    deferred.clear()
+    ended.clear()
+    all
   }
 }

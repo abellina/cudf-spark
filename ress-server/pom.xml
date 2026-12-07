@@ -55,6 +55,19 @@
             <version>${spark.version}</version>
             <scope>provided</scope>
         </dependency>
+        <!-- Hadoop and YARN APIs for RessYarnAuxiliaryService, supplied by the NodeManager. -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-common</artifactId>
+            <version>3.4.1</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-yarn-api</artifactId>
+            <version>3.4.1</version>
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>org.scalatest</groupId>
             <artifactId>scalatest_${scala.binary.version}</artifactId>

@@ -182,6 +182,9 @@ public final class MapOutputBatchWrite {
         // From here every path ends in finalize, which drops the map reference.
         if (!pipeline.waitForDisk) {
             batch.rawSlab = s;
+
+            // The handoff reader can be served from the raw slab now.
+            map.signalRangeWaiters(-1);
         }
         RessPartitionGroupedCompressor compressor = pipeline.compressor;
         compression = new GroupCompression(this, compressor.groupCount(numPartitions()),
@@ -326,6 +329,7 @@ public final class MapOutputBatchWrite {
     void partitionCompressed(int p, HostMemoryBuffer block, int compressedLen, int rawLen) {
         block.incRefCount();
         batch.publishCompressed(p, block, compressedLen);
+        map.signalRangeWaiters(p);
         if (RessLife.partitions()) {
             RessLife.event(lifeTag() + "/p" + p, "COMPRESSED",
                 "raw=" + rawLen + " comp=" + compressedLen);
@@ -361,6 +365,9 @@ public final class MapOutputBatchWrite {
      *  disk tier, then hand them to the block cache, which decides when they leave memory. */
     void groupOnDisk(int[] reduceIds, int[] lens, int n, long firstOffset, int[] sizeMiB) {
         batch.publishOnDisk(reduceIds, lens, n, firstOffset, pipeline.diskSink.blockAlignment());
+        for (int i = 0; i < n; i++) {
+            map.signalRangeWaiters(reduceIds[i]);
+        }
         pipeline.blockCache.onDrained(batch, reduceIds, sizeMiB);
     }
 

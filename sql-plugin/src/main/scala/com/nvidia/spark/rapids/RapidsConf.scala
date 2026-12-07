@@ -594,7 +594,15 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val pinnedPoolParallelInitThreads: String = get(PINNED_POOL_PARALLEL_INIT_THREADS)
 
-  lazy val offHeapLimitEnabled: Boolean = get(OFF_HEAP_LIMIT_ENABLED)
+  // RESS allocates host memory outside the plugin's accounting (its pageable and pinned pools,
+  // and the ingest budget), so with the limit off a RESS deployment has no bound on host
+  // allocation.
+  lazy val offHeapLimitEnabled: Boolean =
+    if (getStr(OFF_HEAP_LIMIT_ENABLED.key).isDefined) {
+      get(OFF_HEAP_LIMIT_ENABLED)
+    } else {
+      ressEnabled
+    }
 
   lazy val offHeapLimit: Option[Long] = get(OFF_HEAP_LIMIT_SIZE)
 
@@ -1092,6 +1100,14 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val shuffleMultiThreadedReaderThreads: Int = get(SHUFFLE_MULTITHREADED_READER_THREADS)
 
+  lazy val ressEnabled: Boolean = get(RESS_ENABLED)
+  lazy val ressLocalModeEnabled: Boolean = get(RESS_LOCAL_MODE_ENABLED)
+  lazy val ressLocalModePort: Int = get(RESS_LOCAL_MODE_PORT)
+  lazy val ressHost: Option[String] = get(RESS_HOST)
+  lazy val ressAdvertiseHost: Option[String] = get(RESS_ADVERTISE_HOST)
+  lazy val ressPort: Int = get(RESS_PORT)
+  lazy val ressIpcSocketDir: String = get(RESS_IPC_SOCKET_DIR)
+
   lazy val shuffleParitioningMaxCpuBatchSize: Long = get(SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE)
 
   lazy val shuffleKudoSerializerEnabled: Boolean = get(SHUFFLE_KUDO_SERIALIZER_ENABLED)
@@ -1116,6 +1132,39 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
       .withName(get(SHUFFLE_MANAGER_MODE)) == RapidsShuffleManagerMode.MULTITHREADED
 
   def isMultithreadedShuffleSkipMergeEnabled: Boolean = get(MULTITHREADED_SHUFFLE_SKIP_MERGE)
+
+  // RESS handoff reader: the read side returns GPU ColumnarBatches, like RAPIDS shuffle. With
+  // spark.rapids.ress.reader.defaultApi the read is the classic block-fetch reader, whose output
+  // is serialized (KudoSerializedTableColumn), so RESS is excluded and consumers deserialize
+  // through addPostShuffleCoalesce -> GpuShuffleCoalesceExec.
+  def isGPUShuffle: Boolean =
+    (isUCXShuffleManagerMode || ressHandoffEnabled) &&
+      !ressReaderDefaultApi
+
+  lazy val ressHandoffEnabled: Boolean = ressEnabled && get(RESS_HANDOFF_ENABLED)
+  lazy val ressReaderDefaultApi: Boolean = ressEnabled && get(RESS_READER_DEFAULT_API)
+  lazy val ressHandoffTargetBatchBytes: Long = get(RESS_HANDOFF_TARGET_BATCH_BYTES)
+  lazy val ressReduceBudgetBytes: Long = get(RESS_REDUCE_BUDGET_BYTES)
+  lazy val ressReduceChunkEstimateBytes: Long = get(RESS_REDUCE_CHUNK_ESTIMATE_BYTES)
+  lazy val ressReaderDeviceGateBytes: Long = get(RESS_READER_DEVICE_GATE_BYTES)
+  lazy val ressReaderDeviceGateDefaultTaskBytes: Long =
+    get(RESS_READER_DEVICE_GATE_DEFAULT_TASK_BYTES)
+  lazy val ressReaderPreAdmissionFetchBytes: Long = get(RESS_READER_PRE_ADMISSION_FETCH_BYTES)
+  lazy val ressReaderPreAdmissionTasks: Int = get(RESS_READER_PRE_ADMISSION_TASKS)
+  lazy val ressReaderPrefetchWhileQueued: Boolean = get(RESS_READER_PREFETCH_WHILE_QUEUED)
+  lazy val ressReaderDeviceGateFixedRatio: Boolean = get(RESS_READER_DEVICE_GATE_FIXED_RATIO)
+  lazy val ressReaderDeviceGateReleaseAtWrite: Boolean =
+    get(RESS_READER_DEVICE_GATE_RELEASE_AT_WRITE)
+  lazy val ressReaderDeviceGateBytesPerPartitionByte: Double =
+    get(RESS_READER_DEVICE_GATE_BYTES_PER_PARTITION_BYTE)
+  lazy val ressReaderDeviceGateMinTaskBytes: Long = get(RESS_READER_DEVICE_GATE_MIN_TASK_BYTES)
+  lazy val ressReaderDeviceGateReleaseAtReadEnd: Boolean =
+    get(RESS_READER_DEVICE_GATE_RELEASE_AT_READ_END)
+  lazy val ressReducePartialAdmissionFloorBytes: Long =
+    get(RESS_REDUCE_PARTIAL_ADMISSION_FLOOR_BYTES)
+  lazy val ressServeMaxChunkBytes: Long = get(RESS_SERVE_MAX_CHUNK_BYTES)
+  lazy val ressHandoffMaxConcurrentPerReducer: Integer =
+    get(RESS_HANDOFF_MAX_CONCURRENT_PER_REDUCER)
 
   def shuffleKudoGpuSerializerEnabled: Boolean = shuffleKudoSerializerEnabled &&
     shuffleKudoWriteMode == ShuffleKudoMode.GPU

@@ -185,6 +185,10 @@ object TrampolineUtil {
     ShutdownHookManager.addShutdownHook(priority)(() => runnable.run())
   }
 
+  def removeShutdownHook(ref: AnyRef): Boolean = {
+    ShutdownHookManager.removeShutdownHook(ref)
+  }
+
   def classForName[C](
       className: String,
       initialize: Boolean = true,

@@ -452,6 +452,276 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
         .integerConf
         .createWithDefault(20)
 
+  val RESS_ENABLED = conf("spark.rapids.ress.enabled")
+    .doc("Route multi-threaded shuffle writes to RESS (RAPIDS External Shuffle Service) " +
+      "instead of local disk. Requires spark.rapids.ress.host and spark.rapids.ress.port " +
+      "unless spark.rapids.ress.localMode.enabled=true.")
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(false)
+
+  val RESS_LOCAL_MODE_ENABLED = conf("spark.rapids.ress.localMode.enabled")
+    .doc("When RESS is enabled, start an executor-local in-process RESS server instead " +
+      "of connecting to a NodeManager auxiliary service or daemonset. This is intended " +
+      "for local/integration testing; the executor connects to 127.0.0.1 and advertises " +
+      "the bound local RESS port to peer reducers.")
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(false)
+
+  val RESS_LOCAL_MODE_PORT = conf("spark.rapids.ress.localMode.port")
+    .doc("Port used by executor-local RESS when spark.rapids.ress.localMode.enabled=true. " +
+      "The default 0 asks the OS for a free port, which allows multiple local executors " +
+      "on one host.")
+    .startupOnly()
+    .integerConf
+    .createWithDefault(0)
+
+  val RESS_HANDOFF_ENABLED = conf("spark.rapids.ress.handoff.enabled")
+    .doc("When RESS is enabled, route the reducer-side shuffle fetch through the GPU " +
+      "handoff path (server-side decompress + H2D into a reducer-provided device buffer). " +
+      "Requires the server-side RESS NM also has handoff enabled. When true the reducer " +
+      "produces fully-assembled GPU ColumnarBatches, so downstream operators must " +
+      "treat shuffle output as GPU-resident (see isGPUShuffle).")
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(false)
+
+  val RESS_READER_DEFAULT_API = conf("spark.rapids.ress.reader.defaultApi")
+    .doc("When RESS is enabled, read the reducer-side shuffle using Spark's classic block-fetch " +
+      "API via the regular RapidsShuffleThreadedReader (fetch raw compressed blocks from the " +
+      "ress-service using ShuffleBlockFetcherIterator, then decompress + kudo-decode on the GPU) " +
+      "instead of the RESS GPU handoff path. Keep spark.rapids.ress.handoff.enabled=true: the " +
+      "WRITE keeps full handoff (GpuPartitioning.usesRessHandoff/coalesceAfter and the RESS IPC " +
+      "write are preserved), but for defaultApi isGPUShuffle is treated as false on the READ side " +
+      "so joins/consumers deserialize the serialized (KudoSerializedTableColumn) blocks via " +
+      "GpuShuffleCoalesceExec. Read handoff off, write handoff on.")
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(false)
+
+  val RESS_HANDOFF_TARGET_BATCH_BYTES =
+    conf("spark.rapids.ress.handoff.targetBatchBytes")
+      .doc("Maximum raw decoded bytes per RESS handoff stream chunk. If a reducer " +
+        "request exceeds this cap, the RESS server returns multiple chunks for the " +
+        "same stream.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(1L << 26) // 64 MiB
+
+  val RESS_READER_DEVICE_GATE_BYTES =
+    conf("spark.rapids.ress.reader.deviceGateBytes")
+      .doc("Two-gate reduce admission. When > 0, a RESS reduce task issues its fetches first and " +
+        "then waits, in task-priority order, for this executor-wide device-byte budget before it " +
+        "first uses the GPU; the GPU semaphore acquire follows admission. Each task reserves its " +
+        "stage's measured per-task device footprint, or deviceGateDefaultTaskBytes before one is " +
+        "known. 0 disables (the reader acquires the GPU semaphore before fetching).")
+      .internal()
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(0L)
+
+  val RESS_READER_DEVICE_GATE_DEFAULT_TASK_BYTES =
+    conf("spark.rapids.ress.reader.deviceGateDefaultTaskBytes")
+      .doc("Device bytes a task reserves from deviceGateBytes before any task of its stage has " +
+        "finished and reported a footprint.")
+      .internal()
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(10L * 1024 * 1024 * 1024)
+
+  val RESS_READER_PRE_ADMISSION_FETCH_BYTES =
+    conf("spark.rapids.ress.reader.preAdmissionFetchBytes")
+      .doc("With deviceGateBytes > 0: host reduce-budget bytes a task may hold for fetches " +
+        "issued before it is admitted to the GPU.")
+      .internal()
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(1024L * 1024 * 1024)
+
+  val RESS_READER_PRE_ADMISSION_TASKS =
+    conf("spark.rapids.ress.reader.preAdmissionTasks")
+      .doc("With deviceGateBytes > 0: how many not-yet-admitted tasks, next in admission order, " +
+        "may prefetch before they are admitted (each up to preAdmissionFetchBytes).")
+      .internal()
+      .startupOnly()
+      .integerConf
+      .createWithDefault(2)
+
+  val RESS_READER_PREFETCH_WHILE_QUEUED =
+    conf("spark.rapids.ress.reader.prefetchWhileQueued")
+      .doc("With deviceGateBytes == 0: the next preAdmissionTasks RESS reduce tasks queued for " +
+        "the GPU semaphore issue their fetches (up to preAdmissionFetchBytes each) before they " +
+        "acquire it; the semaphore still decides GPU admission.")
+      .internal()
+      .startupOnly()
+      .booleanConf
+      .createWithDefault(false)
+
+  val RESS_READER_DEVICE_GATE_RELEASE_AT_READ_END =
+    conf("spark.rapids.ress.reader.deviceGateReleaseAtReadEnd")
+      .doc("With deviceGateBytes > 0: return a task's device-gate reservation when its RESS " +
+        "read finishes instead of when the task ends, so the gate bounds concurrent readers and " +
+        "compute and write overlap the next reader. The task stays admitted for later reads.")
+      .internal()
+      .startupOnly()
+      .booleanConf
+      .createWithDefault(false)
+
+  val RESS_READER_DEVICE_GATE_BYTES_PER_PARTITION_BYTE =
+    conf("spark.rapids.ress.reader.deviceGateBytesPerPartitionByte")
+      .doc("With deviceGateBytes > 0: when > 0, a task reserves this many device bytes per byte " +
+        "of its shuffle partition until a task of its stage has finished, then the stage's " +
+        "largest measured footprint / partition-bytes ratio times its own partition bytes, " +
+        "clamped to [deviceGateMinTaskBytes, deviceGateBytes]. 0 uses deviceGateDefaultTaskBytes " +
+        "and the stage's largest measured footprint.")
+      .internal()
+      .startupOnly()
+      .doubleConf
+      .createWithDefault(0.0)
+
+  val RESS_READER_DEVICE_GATE_MIN_TASK_BYTES =
+    conf("spark.rapids.ress.reader.deviceGateMinTaskBytes")
+      .doc("Smallest device reservation per task when deviceGateBytesPerPartitionByte > 0.")
+      .internal()
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(256L * 1024 * 1024)
+
+  val RESS_READER_DEVICE_GATE_RELEASE_AT_WRITE =
+    conf("spark.rapids.ress.reader.deviceGateReleaseAtWrite")
+      .doc("With deviceGateBytes > 0: return a task's device-gate reservation when the RESS " +
+        "writer first releases the GPU semaphore after committing a batch.")
+      .internal()
+      .startupOnly()
+      .booleanConf
+      .createWithDefault(false)
+
+  val RESS_READER_DEVICE_GATE_FIXED_RATIO =
+    conf("spark.rapids.ress.reader.deviceGateFixedRatio")
+      .doc("With deviceGateBytesPerPartitionByte > 0: always reserve that many bytes per " +
+        "partition byte; do not replace it with the stage's measured footprint ratio. With 1.0 " +
+        "the gate is a partition-byte budget.")
+      .internal()
+      .startupOnly()
+      .booleanConf
+      .createWithDefault(false)
+
+  val RESS_REDUCE_CHUNK_ESTIMATE_BYTES =
+    conf("spark.rapids.ress.reduce.chunkEstimateBytes")
+      .doc("Per-chunk size estimate used to turn a source's outstanding BYTES into a number of "
+        + "concurrent chunk requests. 0 means use handoff.targetBatchBytes, which at its 2GB "
+        + "default yields a prefetch depth of 1 for every real source, so each chunk boundary "
+        + "costs a full round trip. Measured chunks are ~148MB. Depth stays inside the bytes "
+        + "already reserved for the source, so this cannot exceed the reduce budget.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(0L)
+
+  val RESS_REDUCE_BUDGET_BYTES =
+    conf("spark.rapids.ress.reduce.budgetBytes")
+      .doc("Host memory, in bytes, that reduce-side RESS fetch may hold at once. The budget is " +
+        "shared by every concurrent task in the executor -- a per-task budget would let N " +
+        "reducers each reserve the full amount, which is no bound at all. Admission is ordered " +
+        "by the same task priority the GPU semaphore uses, so the two cannot invert each other. " +
+        "A single source larger than the whole budget is still admitted, so a skewed reduce " +
+        "cannot deadlock.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(16L * 1024 * 1024 * 1024) // 16GB
+
+  val RESS_REDUCE_PARTIAL_ADMISSION_FLOOR_BYTES =
+    conf("spark.rapids.ress.reduce.partialAdmissionFloorBytes")
+      .doc("Least reduce budget, in bytes, that may be granted to a task as a PARTIAL " +
+        "reservation. Admission reserves a source's whole estimated size, but delivery is " +
+        "per-chunk and the reservation is corrected upward as chunks land, so a task that " +
+        "cannot get its full estimate can start with less. It must get at least one server " +
+        "chunk's worth, or it holds budget it cannot issue work against -- a livelock in place " +
+        "of the deadlock. The default mirrors spark.rapids.ress.serveTargetChunkBytes (4MiB), " +
+        "the size the serve path aims to emit; raise both together if that is retuned.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(4L * 1024 * 1024)
+
+  val RESS_SERVE_MAX_CHUNK_BYTES = conf("spark.rapids.ress.serveMaxChunkBytes")
+      .doc("Largest on-wire chunk the RESS serve path may emit, mirroring the server-side key of " +
+        "the same name. The READER needs it because a chunk request must reserve enough budget to " +
+        "cover the biggest reply it could receive: `expand` cannot refuse bytes that are already " +
+        "in host memory, so reserving less than this is how the reduce budget was pushed to 113% " +
+        "of its limit. Keep this in step with the server setting; too small silently reintroduces " +
+        "the overshoot.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(256L * 1024 * 1024)
+
+  val RESS_PAGEABLE_POOL_BYTES = conf("spark.rapids.ress.pageablePoolBytes")
+    .doc("Size in bytes of the RESS local-mode pageable compressed-output pool. " +
+      "Accepts a byte string (e.g. 20GB). Unset lets RESS auto-size from the off-heap limit.")
+    .startupOnly()
+    .bytesConf(ByteUnit.BYTE)
+    .createOptional
+
+  val RESS_PAGEABLE_POOL_HEADROOM_BYTES =
+    conf("spark.rapids.ress.pageablePoolHeadroomBytes")
+    .doc("Headroom in bytes kept below the off-heap limit when auto-sizing the RESS " +
+      "pageable pool. Accepts a byte string (e.g. 1GB).")
+    .startupOnly()
+    .bytesConf(ByteUnit.BYTE)
+    .createOptional
+
+  val RESS_HANDOFF_MAX_CONCURRENT_PER_REDUCER =
+    conf("spark.rapids.ress.handoff.maxConcurrentPerReducer")
+      .doc("Advisory prefetch depth: how many RESS handoff chunks a reducer should request " +
+        "concurrently. This is a HINT ONLY and does NOT gate emission on the server. It used to " +
+        "size a per-stream semaphore that blocked the serve path until a reducer completed a " +
+        "batch, which deadlocked at the default of 2: the producer waited on the consumer " +
+        "while the consumer waited for the chunk the producer was trying to emit. Server-side " +
+        "flow control is by BYTES (the readyAhead budget), never by a count of chunks.")
+      .startupOnly()
+      .integerConf
+      .createWithDefault(2)
+
+  val RESS_HANDOFF_MAX_CONCURRENT_STREAMS =
+    conf("spark.rapids.ress.handoff.maxConcurrentStreams")
+      .doc("Maximum number of concurrently open RESS handoff streams per RESS server. " +
+        "The reducer chunk window controls per-task overlap; this cap limits " +
+        "server-side decode/copy contention. Set to 0 to disable the NM-wide gate " +
+        "and rely on reducer windows plus pinned-memory backpressure.")
+      .startupOnly()
+      .integerConf
+      .createWithDefault(0)
+
+  val RESS_HOST = conf("spark.rapids.ress.host")
+    .doc("Hostname of the RESS server.")
+    .startupOnly()
+    .stringConf
+    .createOptional
+
+  val RESS_ADVERTISE_HOST = conf("spark.rapids.ress.advertiseHost")
+    .doc("Hostname to advertise in RESS shuffle map-output metadata. If unset, " +
+      "RESS advertises the executor BlockManager host, which is correct for YARN " +
+      "aux services and host-networked Kubernetes daemons. Set this when reducers " +
+      "must fetch through a different routable daemon address, such as a Kubernetes " +
+      "Service.")
+    .startupOnly()
+    .stringConf
+    .createOptional
+
+  val RESS_PORT = conf("spark.rapids.ress.port")
+    .doc("Port of the RESS server.")
+    .startupOnly()
+    .integerConf
+    .createWithDefault(7337)
+
+  val RESS_IPC_SOCKET_DIR = conf("spark.rapids.ress.ipc.socketDir")
+    .doc("Directory used for the AF_UNIX socket path when the executor sends " +
+      "its CUDA mempool file descriptor to RESS. On Kubernetes this must be a " +
+      "hostPath or other filesystem path shared with the RESS DaemonSet pod.")
+    .internal()
+    .startupOnly()
+    .stringConf
+    .createWithDefault("/tmp")
+
   val SHUFFLE_KUDO_SERIALIZER_ENABLED = conf("spark.cudf.shuffle.kudo.serializer.enabled")
     .doc("Enable or disable the Kudo serializer for the shuffle.")
     .internal()

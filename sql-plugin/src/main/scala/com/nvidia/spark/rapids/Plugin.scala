@@ -542,22 +542,29 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     GpuCoreDumpHandler.driverInit(sc, conf)
     ProfilerOnDriver.init(sc, conf)
 
-    // Initialize ShuffleCleanupManager and listener for MULTITHREADED mode when:
-    // 1. skipMerge is enabled
-    // 2. ESS is disabled
-    // 3. Off-heap memory limits are enabled
+    // Initialize ShuffleCleanupManager and listener for shuffle modes with
+    // executor-side cleanup state. The classic multithreaded skipMerge path
+    // requires ESS disabled and host off-heap limits enabled. RESS is different:
+    // it intentionally runs with Spark's external shuffle service enabled, and
+    // its cleanup path does not depend on MultithreadedShuffleBufferCatalog.
     //
     // Spark 4.x can call DriverPlugin.init before SparkEnv/shuffleManager are fully initialized,
     // so we must avoid SparkEnv-based checks here and use SparkConf instead.
     val isEssEnabledByConf =
       sparkConf.getBoolean(TrampolineUtil.shuffleServiceEnabledKey, false)
-    if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled &&
-        !isEssEnabledByConf && conf.offHeapLimitEnabled) {
+    val cleanupEnabledByConf =
+      sparkConf.getBoolean("spark.rapids.shuffle.cleanup.enabled", true)
+    val cleanupEnabledForRess =
+      cleanupEnabledByConf && conf.isMultiThreadedShuffleManagerMode && conf.ressEnabled
+    val cleanupEnabledForSkipMerge =
+      conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled &&
+        !isEssEnabledByConf && conf.offHeapLimitEnabled
+    if (cleanupEnabledForRess || cleanupEnabledForSkipMerge) {
       ShuffleCleanupManager.init(sc)
       shuffleCleanupListener = new ShuffleCleanupListener()
       sc.addSparkListener(shuffleCleanupListener)
-      logInfo("ShuffleCleanupManager and listener initialized for MULTITHREADED shuffle mode " +
-        "(skipMerge enabled, ESS disabled, off-heap limits on)")
+      val cleanupMode = if (cleanupEnabledForRess) "RESS" else "MULTITHREADED skipMerge"
+      logInfo(s"ShuffleCleanupManager and listener initialized for $cleanupMode shuffle cleanup")
     } else if (conf.isMultiThreadedShuffleManagerMode &&
         conf.isMultithreadedShuffleSkipMergeEnabled && isEssEnabledByConf) {
       logWarning("ShuffleCleanupManager disabled - External Shuffle Service (ESS) is enabled. " +
@@ -751,6 +758,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           numCores)
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           GpuShuffleEnv.initShuffleManager()
+          GpuShuffleEnv.startRessIfEnabled(conf)
         }
         // Mirror the driver-side fix: use isRapidsShuffleConfigured (SparkConf-only) so
         // heartbeat endpoint creation does not depend on SparkEnv being initialized.
@@ -762,12 +770,19 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         }
         ucxReclaimEndpoint = UcxShuffleReclaimExecutor.start(pluginContext, conf, sparkConf).orNull
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
-          // Initialize ShuffleCleanupEndpoint for MULTITHREADED mode when
-          // MultithreadedShuffleBufferCatalog is enabled (skipMerge=true, ESS disabled,
-          // off-heap limits on). Uses same condition as GpuShuffleEnv.init.
-          if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled
-              && !GpuShuffleEnv.isExternalShuffleEnabled && conf.offHeapLimitEnabled) {
-            logInfo("Initializing shuffle cleanup endpoint for MULTITHREADED mode")
+          // Initialize ShuffleCleanupEndpoint for executor-side shuffle cleanup. RESS does
+          // not require skipMerge or host off-heap limits because cleanup is routed through
+          // RapidsShuffleInternalManagerBase.unregisterShuffle to RESS removeBlocks.
+          val cleanupEnabledByConf =
+            sparkConf.getBoolean("spark.rapids.shuffle.cleanup.enabled", true)
+          val cleanupEnabledForRess =
+            cleanupEnabledByConf && conf.isMultiThreadedShuffleManagerMode && conf.ressEnabled
+          val cleanupEnabledForSkipMerge =
+            conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled &&
+              !GpuShuffleEnv.isExternalShuffleEnabled && conf.offHeapLimitEnabled
+          if (cleanupEnabledForRess || cleanupEnabledForSkipMerge) {
+            val cleanupMode = if (cleanupEnabledForRess) "RESS" else "MULTITHREADED skipMerge"
+            logInfo(s"Initializing shuffle cleanup endpoint for $cleanupMode mode")
             shuffleCleanupEndpoint = new ShuffleCleanupEndpoint(pluginContext)
             shuffleCleanupEndpoint.start()
           } else if (conf.isMultiThreadedShuffleManagerMode &&

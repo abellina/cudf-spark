@@ -17,14 +17,15 @@
 package com.nvidia.spark.rapids.ress.store;
 
 import com.nvidia.spark.rapids.ress.RessUtil;
+import com.nvidia.spark.rapids.ress.memory.HostMemoryByteBuf;
 
 import ai.rapids.cudf.HostMemoryBuffer;
+import io.netty.buffer.ByteBuf;
 
 import java.io.File;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
-import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
  * One ingested batch of a {@link MapOutput}, created by {@link MapOutput#addBatch} before
@@ -139,6 +140,17 @@ final class MapOutputBatch implements EvictableBlocks {
         return partitionOffsetsInBatch[partitionOffsetsInBatch.length - 1];
     }
 
+    /** Raw length of partition p, 0 for an empty partition or a p past this batch's count (a
+     *  batch can cover fewer partitions than its shuffle). */
+    long rawLength(int p) {
+        return p >= 0 && p < numPartitions() ? partitionRawLengths[p] : 0L;
+    }
+
+    /** Offset of partition p in the raw slab. */
+    long rawOffset(int p) {
+        return partitionOffsetsInBatch[p];
+    }
+
     // ---- Compressed-mem tier ----
 
     /** Publishes partition p to the compressed-mem tier. The slot carries the block and its
@@ -159,6 +171,14 @@ final class MapOutputBatch implements EvictableBlocks {
     public HostMemoryBuffer takeBlock(int p) {
         CompressedMemSlot slot = memSlot(p);
         return slot == null ? null : slot.take();
+    }
+
+    /** A reference to the first {@code length} bytes of partition p's compressed block, owned by
+     *  the caller, or null if the block is not in memory. The block stays valid until the
+     *  reference is released, even if eviction takes it meanwhile. */
+    ByteBuf retainedMemView(int p, int length) {
+        CompressedMemSlot slot = memSlot(p);
+        return slot == null ? null : slot.retainedView(length);
     }
 
     /** Compressed length of partition p, 0 until it is published. */
@@ -193,6 +213,11 @@ final class MapOutputBatch implements EvictableBlocks {
         }
     }
 
+    /** Offset of partition p's block in the .cdata file, or {@link #NOT_ON_DISK}. */
+    long fileOffset(int p) {
+        return compressedFileOffsets.get(p);
+    }
+
     /** True once partition p is readable from the compressed-disk tier (or is empty). */
     boolean isOnDisk(int p) {
         return p >= 0 && p < numPartitions() && compressedFileOffsets.get(p) >= 0L;
@@ -212,6 +237,33 @@ final class MapOutputBatch implements EvictableBlocks {
             }
         }
         return true;
+    }
+
+    /** Partition p's tier for diagnostics: "empty", "m", "d", "md", or "NONE". */
+    String tierLabel(int p) {
+        if (p >= 0 && p < numPartitions() && partitionRawLengths[p] == 0L) {
+            return "empty";
+        }
+        boolean m = isResident(p);
+        boolean d = isOnDisk(p);
+        return (m ? "m" : "") + (d ? "d" : "") + ((!m && !d) ? "NONE" : "");
+    }
+
+    /** Adds compressed bytes in memory to {@code out[0]} and on disk to {@code out[1]}. A block
+     *  on disk and still in memory counts in both. */
+    void addTierBytes(long[] out) {
+        for (int p = 0; p < numPartitions(); p++) {
+            int cl = compressedLen(p);
+            if (cl <= 0) {
+                continue;
+            }
+            if (isResident(p)) {
+                out[0] += cl;
+            }
+            if (isOnDisk(p)) {
+                out[1] += cl;
+            }
+        }
     }
 
     /** Partition counts per tier. A partition can count in both mem and disk, and notReady
@@ -246,17 +298,16 @@ final class MapOutputBatch implements EvictableBlocks {
         return RessUtil.mibOf(compressedLen(p));
     }
 
-    /** Partition p's compressed block: its length, and its buffer while it is in memory. */
+    /** Partition p's compressed block: its length, and its buffer while it is in memory. A
+     *  reader's reference and the taker's removal are made under the slot's lock, so a reader
+     *  never references a buffer the taker has already released. */
     static final class CompressedMemSlot {
-
-        private static final AtomicReferenceFieldUpdater<CompressedMemSlot, HostMemoryBuffer>
-            BUFFER = AtomicReferenceFieldUpdater.newUpdater(
-                CompressedMemSlot.class, HostMemoryBuffer.class, "buffer");
 
         /** Compressed length in bytes. */
         final int length;
 
-        /** The compressed bytes, null once eviction or cleanup took them. */
+        /** The compressed bytes, null once eviction or cleanup took them. Written under the
+         *  slot's lock. */
         private volatile HostMemoryBuffer buffer;
 
         CompressedMemSlot(int length, HostMemoryBuffer buffer) {
@@ -269,8 +320,17 @@ final class MapOutputBatch implements EvictableBlocks {
         }
 
         /** Takes the buffer, or null if another taker won. The winner owns the release. */
-        HostMemoryBuffer take() {
-            return BUFFER.getAndSet(this, null);
+        synchronized HostMemoryBuffer take() {
+            HostMemoryBuffer b = buffer;
+            buffer = null;
+            return b;
+        }
+
+        /** A reference to the first {@code len} bytes, owned by the caller, or null if the
+         *  buffer was taken. */
+        synchronized ByteBuf retainedView(int len) {
+            HostMemoryBuffer b = buffer;
+            return b == null ? null : HostMemoryByteBuf.wrap(b, 0, len);
         }
     }
 }

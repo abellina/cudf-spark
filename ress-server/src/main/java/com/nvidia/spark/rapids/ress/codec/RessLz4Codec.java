@@ -22,6 +22,8 @@ import net.jpountz.lz4.LZ4FastDecompressor;
 import net.jpountz.xxhash.XXHash32;
 import net.jpountz.xxhash.XXHashFactory;
 
+import io.netty.buffer.ByteBuf;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -74,6 +76,11 @@ public final class RessLz4Codec implements RessCodec {
         int ceilLog2 = 32 - Integer.numberOfLeadingZeros(this.blockSize - 1);
         this.level = Math.max(0, ceilLog2 - LEVEL_BASE);
     }
+
+    /** Seed of the per-block checksum, Spark's {@code LZ4CompressionCodec.defaultSeed}. */
+    int seed() { return SEED; }
+
+    int blockSize() { return blockSize; }
 
     @Override
     public String name() { return "lz4"; }
@@ -144,6 +151,77 @@ public final class RessLz4Codec implements RessCodec {
     @Override
     public void decompress(ByteBuffer src, int srcOff, int srcLen,
                            ByteBuffer dst, int dstOff, int rawLen) throws IOException {
+        decodeStream(src, srcOff, srcLen, dst, dstOff, rawLen);
+    }
+
+
+    /** Per-thread direct copy of one frame payload that straddles ByteBuf components. */
+    private static final ThreadLocal<ByteBuffer[]> TL_FRAME_SCRATCH =
+        ThreadLocal.withInitial(() -> new ByteBuffer[1]);
+
+    /**
+     * Decodes one LZ4Block stream of {@code srcLen} bytes at {@code srcIndex} of a possibly
+     * fragmented {@code src} into exactly {@code rawLen} bytes at {@code dst} index 0. A payload
+     * inside one direct component is decoded in place. Any other payload (straddling components,
+     * or heap) is first copied into a per-thread direct scratch of at most one frame, so no heap
+     * byte[] reaches lz4-java's JNI, whose array access holds JNI critical sections that block GC.
+     */
+    public static void decodeStream(ByteBuf src, int srcIndex, int srcLen,
+                                  ByteBuffer dst, int rawLen) throws IOException {
+        int end = srcIndex + srcLen;
+        int i = srcIndex;
+        int o = 0;
+        while (i + HEADER_LENGTH <= end) {
+            for (int m = 0; m < MAGIC.length; m++) {
+                if (src.getByte(i + m) != MAGIC[m]) {
+                    throw new IOException("lz4: bad block magic at offset " + (i - srcIndex));
+                }
+            }
+            int method = src.getByte(i + MAGIC.length) & 0xF0;
+            int compressedLen = src.getIntLE(i + MAGIC.length + 1);
+            int originalLen = src.getIntLE(i + MAGIC.length + 5);
+            int payload = i + HEADER_LENGTH;
+            if (originalLen == 0) {
+                i = payload;
+                continue;  // end block of one stream; concatenated streams may follow
+            }
+            if (compressedLen < 0 || originalLen < 0 || payload + compressedLen > end
+                    || o + originalLen > rawLen) {
+                throw new IOException(String.format(
+                    "lz4: block at offset %d (compressed %d, original %d) exceeds input %d or "
+                        + "output %d", i - srcIndex, compressedLen, originalLen, srcLen, rawLen));
+            }
+            ByteBuffer p = null;
+            if (src.nioBufferCount() > 0) {
+                ByteBuffer[] views = src.nioBuffers(payload, compressedLen);
+                if (views.length == 1 && views[0].isDirect()) p = views[0];
+            }
+            if (p == null) {
+                ByteBuffer[] holder = TL_FRAME_SCRATCH.get();
+                if (holder[0] == null || holder[0].capacity() < compressedLen) {
+                    holder[0] = ByteBuffer.allocateDirect(Math.max(compressedLen, 64 << 10));
+                }
+                p = holder[0];
+                p.clear();
+                p.limit(compressedLen);
+                src.getBytes(payload, p);
+                p.flip();
+            }
+            decodePayload(p, p.position(), method, compressedLen, dst, o, originalLen);
+            o += originalLen;
+            i = payload + compressedLen;
+        }
+        if (i != end || o != rawLen) {
+            throw new IOException(String.format(
+                "lz4: stream decoded %d of %d bytes, consumed %d of %d input bytes",
+                o, rawLen, i - srcIndex, srcLen));
+        }
+    }
+
+
+    /** {@link #decompress}, for callers without a codec instance. */
+    public static void decodeStream(ByteBuffer src, int srcOff, int srcLen,
+                                    ByteBuffer dst, int dstOff, int rawLen) throws IOException {
         ByteBuffer in = src.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         int end = srcOff + srcLen;
         int i = srcOff;
