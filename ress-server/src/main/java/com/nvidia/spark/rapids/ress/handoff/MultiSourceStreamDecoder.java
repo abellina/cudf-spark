@@ -103,6 +103,12 @@ final class MultiSourceStreamDecoder implements ChunkDecoder {
         @Override public Object convertToNetty() {
             throw new UnsupportedOperationException("[RESS_HANDOFF] network wire buf");
         }
+
+        // Spark 4.0 ManagedBuffer API (no @Override: absent in Spark 3.5). Called only with
+        // spark.ssl.rpc.enabled; RESS does not support SSL RPC.
+        public Object convertToNettyForSsl() {
+            throw new UnsupportedOperationException("[RESS] SSL RPC (spark.ssl.rpc.enabled) is not supported");
+        }
     }
 
         private static final int PUMP_DECODE_AHEAD = Math.max(1, RessShuffleService.getConf().decodeAhead());

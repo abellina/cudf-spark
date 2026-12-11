@@ -142,6 +142,12 @@ final class ProxyAggregateManagedBuffer extends ManagedBuffer {
         }
     }
 
+    // Spark 4.0 ManagedBuffer API (no @Override: absent in Spark 3.5). Called only with
+    // spark.ssl.rpc.enabled; RESS does not support SSL RPC.
+    public Object convertToNettyForSsl() {
+        throw new UnsupportedOperationException("[RESS] SSL RPC (spark.ssl.rpc.enabled) is not supported");
+    }
+
     private int boundedSize() throws IOException {
         if (size > Integer.MAX_VALUE) {
             throw new IOException("proxy aggregate too large to materialize: " + size);
