@@ -275,16 +275,27 @@ public class RessIngestHandler {
             if (p == null) {
                 LOG.warning(String.format("[RESS] refused a pool fd without a valid OpenIpcPool "
                     + "nonce from pid=%d uid=%d gid=%d", received.pid, received.uid, received.gid));
-                ipcIngestExecutor.submit(() -> discardPoolFd(fd));
+                closeFdQuietly(fd);
             } else {
-                ipcIngestExecutor.submit(() -> importPool(p, fd));
+                try {
+                    ipcIngestExecutor.submit(() -> importPool(p, fd));
+                } catch (java.util.concurrent.RejectedExecutionException e) {
+                    closeFdQuietly(fd);
+                    p.future.completeExceptionally(e);
+                }
             }
         }
     }
 
     private void importPool(PendingPool p, int fd) {
         try {
-            Cuda.setDevice(p.cudaDeviceId);
+            try {
+                Cuda.setDevice(p.cudaDeviceId);
+            } catch (Throwable e) {
+                closeFdQuietly(fd);
+                throw e;
+            }
+            // Closes fd whether or not the import succeeds.
             long peerPool = Cuda.memPoolImportFromPosixFd(fd);
             ImportedIpcPool imported = new ImportedIpcPool(p.key, peerPool, p.cudaDeviceId,
                 ImportedIpcPool.CUDA, poolDestroyRetryExecutor);
@@ -305,15 +316,11 @@ public class RessIngestHandler {
         }
     }
 
-    /**
-     * Close an fd that is not imported. Cuda.memPoolImportFromPosixFd closes the fd whether or
-     * not the import succeeds; a pool it does import is destroyed at once.
-     */
-    private static void discardPoolFd(int fd) {
+    private static void closeFdQuietly(int fd) {
         try {
-            Cuda.memPoolDestroy(Cuda.memPoolImportFromPosixFd(fd));
-        } catch (Throwable ignored) {
-            // Not a pool fd: the failed import closed it.
+            IpcMemUtils.closeFd(fd);
+        } catch (Throwable t) {
+            LOG.warning("[RESS] close of pool fd " + fd + " failed: " + t);
         }
     }
 
