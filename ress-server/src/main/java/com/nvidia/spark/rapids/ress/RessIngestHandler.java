@@ -39,7 +39,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 import ai.rapids.cudf.Cuda;
 import ai.rapids.cudf.HostMemoryBuffer;
-import java.io.File;
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.SecureRandom;
 import java.util.logging.Level;
 
 /**
@@ -58,8 +63,9 @@ public class RessIngestHandler {
     /** Outstanding IPC ingests, so an {@link IpcReleaseRequest} can cancel or await one. */
     private final OutstandingIngests outstanding = new OutstandingIngests();
 
-    // GPU mempool IPC plane. OpenIpcPool: bind AF_UNIX socket, ack, then recvmsg(SCM_RIGHTS)
-    // and import the pool on a worker thread. IpcCopy: import pointer, D2H, submit, free pointer.
+    // GPU mempool IPC plane. OpenIpcPool: register the pool, reply with a nonce; the pool fd
+    // arrives on the fd socket with that nonce and is imported on a worker thread (see the fd
+    // handoff section). IpcCopy: import pointer, D2H, submit, free pointer.
 
     /** appId/execId -> imported peer mempool future. IpcCopy blocks on it to absorb
      *  the race between the OpenIpcPool ack and the import finishing. */
@@ -109,6 +115,7 @@ public class RessIngestHandler {
     }
 
     void close() {
+        closeFdReceiver();
         ipcIngestExecutor.shutdownNow();
         poolDestroyRetryExecutor.shutdownNow();
     }
@@ -122,6 +129,7 @@ public class RessIngestHandler {
         String prefix = appId + "/";
         execKeyByContainer.values().removeIf(k -> k.startsWith(prefix));
         stoppedContainers.values().removeIf(appId::equals);
+        dropPending(p -> p.appId.equals(appId), "application stopped");
         int destroyed = 0;
         for (String key : new ArrayList<>(ipcPoolByExec.keySet())) {
             if (key.startsWith(prefix)) {
@@ -147,6 +155,7 @@ public class RessIngestHandler {
         if (key == null) {
             return false;
         }
+        dropPending(p -> p.key.equals(key), "container stopped");
         CompletableFuture<ImportedIpcPool> ipcPoolEntry = ipcPoolByExec.remove(key);
         ipcDeviceByExec.remove(key);
         if (ipcPoolEntry == null) {
@@ -163,6 +172,170 @@ public class RessIngestHandler {
         // thenAcceptAsync, not getNow: an import still in flight is closed when it finishes.
         // A failed import completes exceptionally and has no pool to destroy.
         ipcPoolEntry.thenAcceptAsync(ImportedIpcPool::close, ipcIngestExecutor);
+    }
+
+    // ---- GPU mempool fd handoff ----
+    //
+    // OpenIpcPool arrives over the RESS RPC, which Spark's authentication covers. It registers the
+    // executor's pool and replies with a one-time nonce and the path of this service's fd socket.
+    // The executor sends its exported pool fd there with the nonce. The socket itself is open to
+    // any local process, so an fd is imported only when its nonce matches a registration.
+
+    /** Nonce length in bytes. */
+    private static final int NONCE_BYTES = 16;
+    /** listen() backlog of the fd socket. */
+    private static final int FD_BACKLOG = 128;
+    /** How long one acceptFd waits before the accept loop rechecks for close. */
+    private static final int FD_ACCEPT_TIMEOUT_MS = 1000;
+
+    /** A registration whose fd has not arrived yet. */
+    private static final class PendingPool {
+        final String key;
+        final String appId;
+        final int cudaDeviceId;
+        final CompletableFuture<ImportedIpcPool> future;
+
+        PendingPool(String key, String appId, int cudaDeviceId,
+                    CompletableFuture<ImportedIpcPool> future) {
+            this.key = key;
+            this.appId = appId;
+            this.cudaDeviceId = cudaDeviceId;
+            this.future = future;
+        }
+    }
+
+    /** Hex nonce -> the registration it was issued for. Removed when its fd arrives. */
+    private final ConcurrentHashMap<String, PendingPool> pendingByNonce = new ConcurrentHashMap<>();
+    private final SecureRandom nonceRandom = new SecureRandom();
+
+    /** The fd socket and its accept thread; unset until {@link #startFdReceiver}. */
+    private volatile int fdListenFd = -1;
+    private volatile String fdSocketPath;
+    private volatile Thread fdAcceptThread;
+    private volatile boolean fdReceiverClosed;
+
+    /**
+     * Listen for pool fds at {@code path}. Called once by the NodeManager service. Local mode
+     * hands device pointers over in-process and does not listen.
+     */
+    synchronized void startFdReceiver(String path) throws IOException {
+        if (fdListenFd >= 0) {
+            throw new IllegalStateException(
+                "[RESS] fd socket already listening at " + fdSocketPath);
+        }
+        int listenFd = IpcMemUtils.listenFdReceiver(path, FD_BACKLOG);
+        try {
+            // Executor containers may run as another user than the NodeManager. Any local process
+            // may connect; only an fd sent with a nonce from an OpenIpcPool reply is imported.
+            Files.setPosixFilePermissions(Paths.get(path),
+                PosixFilePermissions.fromString("rw-rw-rw-"));
+        } catch (IOException | RuntimeException e) {
+            IpcMemUtils.closeFdReceiver(listenFd, path);
+            throw e;
+        }
+        fdListenFd = listenFd;
+        fdSocketPath = path;
+        Thread t = new Thread(this::acceptFds, "ress-ipc-fd-accept");
+        t.setDaemon(true);
+        fdAcceptThread = t;
+        t.start();
+        LOG.info("[RESS] listening for pool fds at " + path);
+    }
+
+    private void closeFdReceiver() {
+        fdReceiverClosed = true;
+        Thread t = fdAcceptThread;
+        if (t != null) {
+            try {
+                t.join(2L * FD_ACCEPT_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (fdListenFd >= 0) {
+            IpcMemUtils.closeFdReceiver(fdListenFd, fdSocketPath);
+            fdListenFd = -1;
+        }
+    }
+
+    private void acceptFds() {
+        while (!fdReceiverClosed) {
+            IpcMemUtils.ReceivedFd received;
+            try {
+                received = IpcMemUtils.acceptFd(fdListenFd, FD_ACCEPT_TIMEOUT_MS);
+            } catch (Throwable t) {
+                // A timeout, or one bad connection: the socket keeps listening.
+                if (!fdReceiverClosed && !(t instanceof SocketTimeoutException)) {
+                    LOG.warning("[RESS] pool fd accept failed: " + t);
+                }
+                continue;
+            }
+            final int fd = received.fd;
+            PendingPool p = pendingByNonce.remove(hex(received.payload));
+            if (p == null) {
+                LOG.warning(String.format("[RESS] refused a pool fd without a valid OpenIpcPool "
+                    + "nonce from pid=%d uid=%d gid=%d", received.pid, received.uid, received.gid));
+                ipcIngestExecutor.submit(() -> discardPoolFd(fd));
+            } else {
+                ipcIngestExecutor.submit(() -> importPool(p, fd));
+            }
+        }
+    }
+
+    private void importPool(PendingPool p, int fd) {
+        try {
+            Cuda.setDevice(p.cudaDeviceId);
+            long peerPool = Cuda.memPoolImportFromPosixFd(fd);
+            ImportedIpcPool imported = new ImportedIpcPool(p.key, peerPool, p.cudaDeviceId,
+                ImportedIpcPool.CUDA, poolDestroyRetryExecutor);
+            LOG.info(String.format("[RESS] OpenIpcPool imported key=%s dev=%d peerPool=0x%x",
+                p.key, p.cudaDeviceId, peerPool));
+            if (stoppedApps.contains(p.appId)) {
+                // stopApplication ran while this import was in flight.
+                LOG.warning(String.format(
+                    "[RESS_POOL_DESTROY] event=import-after-stop key=%s pool=0x%x",
+                    p.key, peerPool));
+                imported.close();
+            }
+            p.future.complete(imported);
+        } catch (Throwable e) {
+            p.future.completeExceptionally(e);
+            LOG.severe(String.format("[RESS] OpenIpcPool import failed key=%s dev=%d: %s",
+                p.key, p.cudaDeviceId, e.getMessage()));
+        }
+    }
+
+    /**
+     * Close an fd that is not imported. Cuda.memPoolImportFromPosixFd closes the fd whether or
+     * not the import succeeds; a pool it does import is destroyed at once.
+     */
+    private static void discardPoolFd(int fd) {
+        try {
+            Cuda.memPoolDestroy(Cuda.memPoolImportFromPosixFd(fd));
+        } catch (Throwable ignored) {
+            // Not a pool fd: the failed import closed it.
+        }
+    }
+
+    /** Drop the registrations {@code which} selects that are still waiting for their fd, and fail
+     *  their pool futures so nothing waits on them. */
+    private void dropPending(java.util.function.Predicate<PendingPool> which, String reason) {
+        pendingByNonce.values().removeIf(p -> {
+            if (!which.test(p)) {
+                return false;
+            }
+            p.future.completeExceptionally(new IllegalStateException(
+                "[RESS] pool fd for " + p.key + " never arrived: " + reason));
+            return true;
+        });
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) {
+            sb.append(String.format("%02x", x & 0xff));
+        }
+        return sb.toString();
     }
 
     void handleOpenIpcPool(OpenIpcPoolRequest req, TransportClient client,
@@ -190,68 +363,39 @@ public class RessIngestHandler {
                     "[RESS] OpenIpcPool after stopContainer for " + key + " " + containerId));
                 return;
             }
-            CompletableFuture<ImportedIpcPool> existing = ipcPoolByExec.get(key);
-            if (existing != null) {
-                LOG.fine(String.format(
-                    "[RESS] OpenIpcPool already in flight for %s; ignoring", key));
-                callback.onSuccess(new OpenIpcPoolAck().encode());
+            String socketPath = fdSocketPath;
+            if (socketPath == null) {
+                callback.onFailure(new IllegalStateException(
+                    "[RESS] OpenIpcPool: this RESS does not receive pool fds"));
                 return;
             }
-            // Bind and ack synchronously; recvmsg(SCM_RIGHTS) + import run on a worker thread.
-            int recvFd;
-            try {
-                recvFd = IpcMemUtils.bindFdReceiver(req.socketPath);
-                // YARN containers may run as a different user than the NM; make the
-                // socket world-writable so the executor's sendmsg does not get EACCES.
-                File sf = new File(req.socketPath);
-                sf.setReadable(true, false);
-                sf.setWritable(true, false);
-            } catch (Throwable e) {
-                LOG.severe("[RESS] OpenIpcPool bind failed: " + e.getMessage());
-                callback.onFailure(e);
-                return;
-            }
-            final int boundFd = recvFd;
-            final String socketPath = req.socketPath;
-            final String appId = req.appId;
-            final String execId = req.execId;
-            final int cudaDeviceId = req.cudaDeviceId;
             CompletableFuture<ImportedIpcPool> poolFuture = new CompletableFuture<>();
-            ipcPoolByExec.put(key, poolFuture);
-            ipcDeviceByExec.put(key, cudaDeviceId);
+            CompletableFuture<ImportedIpcPool> existing =
+                ipcPoolByExec.putIfAbsent(key, poolFuture);
+            if (existing != null) {
+                if (existing.isDone()) {
+                    callback.onFailure(new IllegalStateException(
+                        "[RESS] OpenIpcPool: a pool is already imported for " + key));
+                    return;
+                }
+                // The executor retries before its fd arrived: issue a new nonce for the same
+                // registration and drop the old one.
+                pendingByNonce.values().removeIf(p -> p.key.equals(key));
+                poolFuture = existing;
+            }
+            ipcDeviceByExec.put(key, req.cudaDeviceId);
             if (!containerId.isEmpty()) {
                 execKeyByContainer.put(containerId, key);
                 if (stoppedContainers.containsKey(containerId)) {
                     // stopContainer ran between the check above and the put.
-                    destroyIpcPoolForContainer(appId, containerId);
+                    destroyIpcPoolForContainer(req.appId, containerId);
                 }
             }
-            ipcIngestExecutor.submit(() -> {
-                try {
-                    Cuda.setDevice(cudaDeviceId);
-                    int peerFd = IpcMemUtils.receiveFdAndClose(boundFd, socketPath);
-                    long peerPool = Cuda.memPoolImportFromPosixFd(peerFd);
-                    ImportedIpcPool imported = new ImportedIpcPool(key, peerPool, cudaDeviceId,
-                        ImportedIpcPool.CUDA, poolDestroyRetryExecutor);
-                    LOG.info(String.format(
-                        "[RESS] OpenIpcPool imported app=%s exec=%s dev=%d socket=%s peerPool=0x%x",
-                        appId, execId, cudaDeviceId, socketPath, peerPool));
-                    if (stoppedApps.contains(appId)) {
-                        // stopApplication ran while this import was in flight.
-                        LOG.warning(String.format(
-                            "[RESS_POOL_DESTROY] event=import-after-stop key=%s pool=0x%x",
-                            key, peerPool));
-                        imported.close();
-                    }
-                    poolFuture.complete(imported);
-                } catch (Throwable e) {
-                    poolFuture.completeExceptionally(e);
-                    LOG.severe(String.format(
-                        "[RESS] OpenIpcPool recv/import failed app=%s exec=%s dev=%d socket=%s: %s",
-                        appId, execId, cudaDeviceId, socketPath, e.getMessage()));
-                }
-            });
-            callback.onSuccess(new OpenIpcPoolAck().encode());
+            byte[] nonce = new byte[NONCE_BYTES];
+            nonceRandom.nextBytes(nonce);
+            pendingByNonce.put(hex(nonce),
+                new PendingPool(key, req.appId, req.cudaDeviceId, poolFuture));
+            callback.onSuccess(new OpenIpcPoolAck(nonce, socketPath).encode());
         } finally {
             nvtx.pop();
         }

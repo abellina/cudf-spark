@@ -430,6 +430,17 @@ public class RessShuffleService {
         catch (Throwable ignored) {}
     }
 
+    /**
+     * Listen for executors' GPU mempool fds at {@code <spark.rapids.ress.ipc.socketDir>/
+     * ress-ipc-<port>.sock}. The NodeManager service calls this after {@link #start}; executors
+     * learn the path from their OpenIpcPool reply.
+     */
+    public void startPoolFdReceiver() throws IOException {
+        String path = new java.io.File(ressConf.ipcSocketDir(), "ress-ipc-" + getPort() + ".sock")
+            .getPath();
+        activeHandler.ingestHandler.startFdReceiver(path);
+    }
+
     public int getPort() {
         return server != null ? server.getPort() : -1;
     }

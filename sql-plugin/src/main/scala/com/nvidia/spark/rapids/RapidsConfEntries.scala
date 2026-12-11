@@ -726,15 +726,6 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.rapids.shuffle.compression.
     .integerConf
     .createWithDefault(7337)
 
-  val RESS_IPC_SOCKET_DIR = conf("spark.rapids.ress.ipc.socketDir")
-    .doc("Directory used for the AF_UNIX socket path when the executor sends " +
-      "its CUDA mempool file descriptor to RESS. On Kubernetes this must be a " +
-      "hostPath or other filesystem path shared with the RESS DaemonSet pod.")
-    .internal()
-    .startupOnly()
-    .stringConf
-    .createWithDefault("/tmp")
-
   val SHUFFLE_KUDO_SERIALIZER_ENABLED = conf("spark.rapids.shuffle.kudo.serializer.enabled")
     .doc("Enable or disable the Kudo serializer for the shuffle.")
     .internal()

@@ -976,8 +976,6 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val ressHost: Option[String] = get(RESS_HOST)
   lazy val ressAdvertiseHost: Option[String] = get(RESS_ADVERTISE_HOST)
   lazy val ressPort: Int = get(RESS_PORT)
-  lazy val ressIpcSocketDir: String = get(RESS_IPC_SOCKET_DIR)
-
   lazy val shuffleParitioningMaxCpuBatchSize: Long = get(SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE)
 
   lazy val shuffleKudoSerializerEnabled: Boolean = get(SHUFFLE_KUDO_SERIALIZER_ENABLED)
