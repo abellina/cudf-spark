@@ -22,6 +22,7 @@ import com.nvidia.spark.rapids.ress.store.RessFileManager;
 import com.nvidia.spark.rapids.ress.handoff.RessFetchHandler;
 import com.nvidia.spark.rapids.ress.handoff.RessFetchHandoffRegistry;
 import com.nvidia.spark.rapids.ress.handoff.FetchGate;
+import com.nvidia.spark.rapids.ress.handoff.RessPeerClients;
 import com.nvidia.spark.rapids.ress.store.RessMapOutputStore;
 import com.nvidia.spark.rapids.ress.store.RessMapOutputServe;
 import com.nvidia.spark.rapids.ress.memory.HostMemoryByteBufAllocator;
@@ -36,8 +37,8 @@ import io.netty.channel.Channel;
 import org.apache.spark.network.buffer.ManagedBuffer;
 import org.apache.spark.network.client.RpcResponseCallback;
 import org.apache.spark.network.client.TransportClient;
-import org.apache.spark.network.client.TransportClientFactory;
 import org.apache.spark.network.TransportContext;
+import org.apache.spark.network.sasl.SecretKeyHolder;
 import org.apache.spark.network.server.OneForOneStreamManager;
 import org.apache.spark.network.server.NoOpRpcHandler;
 import org.apache.spark.network.server.RpcHandler;
@@ -100,6 +101,8 @@ public class RessBlockHandler extends RpcHandler {
     final RessServeHandler serveHandler;
     final RessFetchHandler fetchHandler;
     final RessIngestHandler ingestHandler;
+    /** Peer fetch clients; one factory per app when authentication is on. */
+    private final RessPeerClients peerClients;
 
     /**
      * Per-app fetch channels. stopApplication calls
@@ -135,13 +138,18 @@ public class RessBlockHandler extends RpcHandler {
         }
     }
 
+    /**
+     * @param secretHolder the apps' secrets when {@code spark.authenticate} is on, else null.
+     *     Peer fetches then authenticate as the app whose blocks they fetch.
+     */
     public RessBlockHandler(
             RessMapOutputStore store,
             RessFileManager fileManager,
             RessMapOutputServe serve,
             TransportConf transportConf,
             RessConf ressConf,
-            RessNvtx nvtx) {
+            RessNvtx nvtx,
+            SecretKeyHolder secretHolder) {
         boolean nvtxOn = nvtx.enabled();
         LOG.info("[RESS] RessNvtx ENABLED=" + nvtxOn);
         LOG.info("[RESS] codeSource " + codeSourceDigest());
@@ -155,10 +163,9 @@ public class RessBlockHandler extends RpcHandler {
         // read + frame decode land peer shuffle bytes DIRECTLY into RMM HostMemoryBuffers, never
         // into Netty's global DIRECT arena (whose exhaustion -> OutOfDirectMemoryError failed job
         // 202). The bootstrap runs per-connection before any fetch response is read.
-        TransportClientFactory proxyClientFactory = new TransportContext(
-            transportConf, new NoOpRpcHandler(), true).createClientFactory(
-                Collections.singletonList(
-                    (client, channel) -> configureProxyClientChannel(channel)));
+        this.peerClients = new RessPeerClients(transportConf,
+            new TransportContext(transportConf, new NoOpRpcHandler(), true),
+            (client, channel) -> configureProxyClientChannel(channel), secretHolder);
         ExecutorService serveExecutor = RessPools.newFixed(
             "serve", Math.max(1, ressConf.serveThreads()), "ress-serve-worker");
         // Handoff reader pools: fetch (peer source fetches), emit (one per active stream),
@@ -193,7 +200,7 @@ public class RessBlockHandler extends RpcHandler {
         RessFetchHandoffRegistry handoffRegistry = new RessFetchHandoffRegistry(
             ressConf.handoffBatchTimeoutMs(), handoffMaxConcurrentStreams);
         this.fetchHandler = new RessFetchHandler(this, emitExecutor, h2dExecutor,
-            handoffStreamExecutor, fetchGate, proxyClientFactory, handoffRegistry,
+            handoffStreamExecutor, fetchGate, peerClients, handoffRegistry,
             ressConf.handoffEnabled());
         this.ingestHandler =
             new RessIngestHandler(this, store, ipcIngestExecutor, nvtx);
@@ -238,30 +245,68 @@ public class RessBlockHandler extends RpcHandler {
 
     // ---- Receive ----
 
+    /**
+     * With authentication on, a connection authenticated as one app may act only for that app,
+     * as in Spark's ExternalBlockHandler.checkAuth. No-op when the connection did not
+     * authenticate (authentication off) or for an in-process call ({@code client} null).
+     */
+    public static void checkAuth(TransportClient client, String appId) {
+        if (client != null && client.getClientId() != null
+                && !client.getClientId().equals(appId)) {
+            throw new SecurityException(String.format(
+                "[RESS] client authenticated as %s is not authorized for app %s",
+                client.getClientId(), appId));
+        }
+    }
+
     @Override
     public void receive(TransportClient client, ByteBuffer message, RpcResponseCallback callback) {
         rpcCount.incrementAndGet();
+        try {
+            receiveChecked(client, message, callback);
+        } catch (SecurityException e) {
+            LOG.warning(e.getMessage());
+            callback.onFailure(e);
+        }
+    }
+
+    private void receiveChecked(TransportClient client, ByteBuffer message,
+                                RpcResponseCallback callback) {
         // Intercept RESS-custom type bytes before Spark's decoder (Spark only knows types 0–19).
         byte typeId = message.get(0);  // absolute read — does not advance position
         if (typeId == OpenIpcPoolRequest.TYPE_ID) {
-            ingestHandler.handleOpenIpcPool(OpenIpcPoolRequest.decode(message.slice()), client, callback);
+            OpenIpcPoolRequest req = OpenIpcPoolRequest.decode(message.slice());
+            checkAuth(client, req.appId);
+            ingestHandler.handleOpenIpcPool(req, client, callback);
             return;
         } else if (typeId == IpcCopyRequest.TYPE_ID) {
-            ingestHandler.handleIpcCopy(IpcCopyRequest.decode(message.slice()), callback);
+            IpcCopyRequest req = IpcCopyRequest.decode(message.slice());
+            checkAuth(client, req.appId);
+            ingestHandler.handleIpcCopy(req, callback);
             return;
         } else if (typeId == IpcReleaseRequest.TYPE_ID) {
-            ingestHandler.handleIpcRelease(IpcReleaseRequest.decode(message.slice()), callback);
+            IpcReleaseRequest req = IpcReleaseRequest.decode(message.slice());
+            checkAuth(client, req.appId);
+            ingestHandler.handleIpcRelease(req, callback);
             return;
         } else if (typeId == SealMapRequest.TYPE_ID) {
-            ingestHandler.handleSealMap(SealMapRequest.decode(message.slice()), callback);
+            SealMapRequest req = SealMapRequest.decode(message.slice());
+            checkAuth(client, req.appId);
+            ingestHandler.handleSealMap(req, callback);
             return;
         } else if (typeId == FetchAndDecodeRequest.TYPE_ID) {
-            fetchHandler.handleFetchAndDecode(client, FetchAndDecodeRequest.decode(message.slice()), callback);
+            FetchAndDecodeRequest req = FetchAndDecodeRequest.decode(message.slice());
+            checkAuth(client, req.appId);
+            fetchHandler.handleFetchAndDecode(client, req, callback);
             return;
         } else if (typeId == AcceptIntoRequest.TYPE_ID) {
-            fetchHandler.handleAcceptInto(client, AcceptIntoRequest.decode(message.slice()), callback);
+            AcceptIntoRequest req = AcceptIntoRequest.decode(message.slice());
+            checkAuth(client, req.appId);
+            fetchHandler.handleAcceptInto(client, req, callback);
             return;
         } else if (typeId == BatchAbort.TYPE_ID) {
+            // BatchAbort and FetchNextChunk carry ids only; RessFetchHandler checks the app
+            // of the stream or batch they name.
             fetchHandler.handleBatchAbort(client, BatchAbort.decode(message.slice()), callback);
             return;
         } else if (typeId == FetchNextChunk.TYPE_ID) {
@@ -269,6 +314,7 @@ public class RessBlockHandler extends RpcHandler {
             return;
         }
         BlockTransferMessage msg = BlockTransferMessage.Decoder.fromByteBuffer(message);
+        checkAuth(client, appIdOf(msg));
 
         if (msg instanceof FetchShuffleBlocks) {
             serveHandler.handleFetchShuffleBlocks((FetchShuffleBlocks) msg, client, callback);
@@ -296,6 +342,18 @@ public class RessBlockHandler extends RpcHandler {
             callback.onFailure(new UnsupportedOperationException(
                 "Unsupported message type: " + msg.getClass().getSimpleName()));
         }
+    }
+
+    /** The app a Spark shuffle message is for, or null for a type RESS does not handle. */
+    private static String appIdOf(BlockTransferMessage msg) {
+        if (msg instanceof FetchShuffleBlocks) return ((FetchShuffleBlocks) msg).appId;
+        if (msg instanceof OpenBlocks) return ((OpenBlocks) msg).appId;
+        if (msg instanceof RegisterExecutor) return ((RegisterExecutor) msg).appId;
+        if (msg instanceof RemoveBlocks) return ((RemoveBlocks) msg).appId;
+        if (msg instanceof GetLocalDirsForExecutors) return ((GetLocalDirsForExecutors) msg).appId;
+        if (msg instanceof FinalizeShuffleMerge) return ((FinalizeShuffleMerge) msg).appId;
+        if (msg instanceof DiagnoseCorruption) return ((DiagnoseCorruption) msg).appId;
+        return null;
     }
 
     /**
@@ -499,6 +557,7 @@ public class RessBlockHandler extends RpcHandler {
     public void destroyPeerPoolsForApp(String appId) {
         int destroyed = ingestHandler.destroyIpcPoolsForApp(appId);
         cleanupHandoffForApp(appId);
+        peerClients.removeApp(appId);
         // Release streams of this app's fetch channels now rather than when the channels close.
         Set<Channel> chans = appFetchChannels.remove(appId);
         int streamsCleared = 0;
@@ -531,14 +590,16 @@ public class RessBlockHandler extends RpcHandler {
             k -> Collections.newSetFromMap(new ConcurrentHashMap<>())).add(channel);
     }
 
-    /** Register a lazily-cleaned stream with the stream manager (reflective fast path). */
-    public long registerLazyStream(Iterator<ManagedBuffer> iter, Channel fetchChan) {
+    /** Register a lazily-cleaned stream of {@code appId}'s blocks with the stream manager
+     *  (reflective fast path). With authentication on, only a connection authenticated as
+     *  {@code appId} may fetch its chunks. */
+    public long registerLazyStream(String appId, Iterator<ManagedBuffer> iter, Channel fetchChan) {
         if (REGISTER_STREAM_LAZY_METHOD == null) {
-            return streamManager.registerStream(null, iter, fetchChan);
+            return streamManager.registerStream(appId, iter, fetchChan);
         }
         try {
             return (Long) REGISTER_STREAM_LAZY_METHOD.invoke(
-                streamManager, null, iter, fetchChan, Boolean.TRUE);
+                streamManager, appId, iter, fetchChan, Boolean.TRUE);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException) {

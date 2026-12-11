@@ -24,7 +24,10 @@ import com.nvidia.spark.rapids.jni.IpcMemUtils;
 import org.apache.spark.network.TransportContext;
 import org.apache.spark.network.client.RpcResponseCallback;
 import org.apache.spark.network.client.TransportClient;
+import org.apache.spark.network.client.TransportClientBootstrap;
 import org.apache.spark.network.client.TransportClientFactory;
+import org.apache.spark.network.crypto.AuthClientBootstrap;
+import org.apache.spark.network.sasl.SecretKeyHolder;
 import org.apache.spark.network.server.NoOpRpcHandler;
 import org.apache.spark.network.shuffle.protocol.RemoveBlocks;
 import org.apache.spark.network.util.MapConfigProvider;
@@ -33,6 +36,8 @@ import org.apache.spark.network.util.TransportConf;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -66,6 +71,16 @@ public class RessClient implements Closeable {
 
     public RessClient(String ressHost, int ressPort, String appId, String execId,
             Map<String, String> conf) {
+        this(ressHost, ressPort, appId, execId, conf, null);
+    }
+
+    /**
+     * @param secretHolder the app's secret (the executor's SecurityManager) when
+     *     {@code spark.authenticate} is on, else null. Each connection then authenticates as
+     *     {@code appId} before its first request, as Spark's shuffle client does.
+     */
+    public RessClient(String ressHost, int ressPort, String appId, String execId,
+            Map<String, String> conf, SecretKeyHolder secretHolder) {
         this.appId = appId;
         this.execId = execId;
         this.ressHost = ressHost;
@@ -76,7 +91,11 @@ public class RessClient implements Closeable {
             new TransportConf("shuffle", new MapConfigProvider(conf));
         TransportContext context =
             new TransportContext(transportConf, new NoOpRpcHandler(), true);
-        this.clientFactory = context.createClientFactory();
+        List<TransportClientBootstrap> bootstraps = new ArrayList<>();
+        if (secretHolder != null) {
+            bootstraps.add(new AuthClientBootstrap(transportConf, appId, secretHolder));
+        }
+        this.clientFactory = context.createClientFactory(bootstraps);
         this.directHandler = null;
     }
 

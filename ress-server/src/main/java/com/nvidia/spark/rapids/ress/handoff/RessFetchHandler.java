@@ -33,7 +33,6 @@ import io.netty.channel.Channel;
 import org.apache.spark.network.buffer.ManagedBuffer;
 import org.apache.spark.network.client.RpcResponseCallback;
 import org.apache.spark.network.client.TransportClient;
-import org.apache.spark.network.client.TransportClientFactory;
 import org.apache.spark.network.shuffle.protocol.FetchShuffleBlocks;
 
 import java.nio.ByteBuffer;
@@ -76,14 +75,14 @@ public class RessFetchHandler {
                      ExecutorService h2dExecutor,
                      ExecutorService handoffStreamExecutor,
                      FetchGate fetchGate,
-                     TransportClientFactory proxyClientFactory,
+                     RessPeerClients peerClients,
                      RessFetchHandoffRegistry handoffRegistry,
                      boolean handoffEnabled) {
         this.owner = owner;
         this.emitExecutor = emitExecutor;
         this.h2dExecutor = h2dExecutor;
         this.handoffStreamExecutor = handoffStreamExecutor;
-        this.peerFetcher = new PeerFetcher(fetchGate, proxyClientFactory);
+        this.peerFetcher = new PeerFetcher(fetchGate, peerClients);
         this.handoffRegistry = handoffRegistry;
         this.handoffEnabled = handoffEnabled;
     }
@@ -926,6 +925,17 @@ public class RessFetchHandler {
             callback.onSuccess(ByteBuffer.allocate(0));
             return;
         }
+        String appId = req.batchId <= 0L
+            ? handoffRegistry.streamAppId(req.streamId)
+            : handoffRegistry.batchAppId(req.batchId);
+        if (appId != null) {
+            try {
+                RessBlockHandler.checkAuth(client, appId);
+            } catch (SecurityException e) {
+                callback.onFailure(e);
+                return;
+            }
+        }
         if (req.batchId <= 0L) {
             handoffRegistry.closeStream(req.streamId, false);
         } else {
@@ -947,6 +957,12 @@ public class RessFetchHandler {
                 handoffRegistry.lookupStream(req.streamId);
             if (stream == null) {
                 callback.onSuccess(new StreamEnded(req.streamId).encode());
+                return;
+            }
+            try {
+                RessBlockHandler.checkAuth(client, stream.req.appId);
+            } catch (SecurityException e) {
+                callback.onFailure(e);
                 return;
             }
             emitNextStreamChunk(stream, "fetch-next", RessBlockHandler.HANDOFF_RID.incrementAndGet(),

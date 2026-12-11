@@ -108,6 +108,7 @@ public final class RessConf {
     private static final String EMIT_THREADS_KEY =
         ressKey("emitThreads");
     private static final String FALLBACK_PORT_KEY = "spark.shuffle.service.port";
+    private static final String AUTHENTICATE_KEY = "spark.authenticate";
     private static final String FETCH_CHUNK_EST_KEY =
         ressKey("fetchChunkEstimateBytes");
     private static final String FETCH_LOG_MS_KEY =
@@ -442,6 +443,12 @@ public final class RessConf {
     public int    peerStreamsPerFetch()  { return intConf(PEER_STREAMS_PER_FETCH_KEY, "1"); }
 
     // typed per-config accessors
+    /** Require Spark's RPC authentication on every RESS connection, as Spark's YARN shuffle
+     *  service does: in the NodeManager from yarn-site.xml, in local mode from the app's conf. */
+    public boolean authenticate() {
+        return boolConf(AUTHENTICATE_KEY, "false");
+    }
+
     /** Bind port: {@link #PORT_KEY} > {@link #FALLBACK_PORT_KEY} (ESS) > {@code defaultPort}. */
     public int port(int defaultPort) {
         String v = resolve(PORT_KEY, null);

@@ -31,14 +31,19 @@ import com.nvidia.spark.rapids.ress.store.RessMapOutputStore;
 import com.nvidia.spark.rapids.ress.metrics.RessMetrics;
 
 import org.apache.spark.network.TransportContext;
+import org.apache.spark.network.crypto.AuthServerBootstrap;
+import org.apache.spark.network.sasl.SecretKeyHolder;
+import org.apache.spark.network.sasl.ShuffleSecretManager;
 import org.apache.spark.network.server.RpcHandler;
 import org.apache.spark.network.server.TransportServer;
+import org.apache.spark.network.server.TransportServerBootstrap;
 import org.apache.spark.network.util.MapConfigProvider;
 import org.apache.spark.network.util.TransportConf;
 
 import java.io.IOException;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -112,6 +117,10 @@ public class RessShuffleService {
     }
     private TransportServer server;
     private RessBlockHandler activeHandler;
+
+    /** App secrets YARN hands the aux service at initializeApplication. Non-null only when
+     *  {@code spark.authenticate} is on and no secret holder was passed to {@link #start}. */
+    private volatile ShuffleSecretManager secretManager;
     private RessMapOutputStore store;
     private RessFileManager fileManager;
     private RessMapOutputServe serve;
@@ -148,6 +157,19 @@ public class RessShuffleService {
      *  service runs in the executor and leaves the pageable pool to the executor's process. */
     public void start(Map<String, String> conf, int port, boolean ownsPageablePool)
             throws IOException {
+        start(conf, port, ownsPageablePool, null);
+    }
+
+    /**
+     * As {@link #start(Map, int, boolean)}. With {@code spark.authenticate} on, every connection
+     * must pass Spark's RPC authentication before RESS sees a message, and a message is served
+     * only for the app the connection authenticated as.
+     *
+     * @param secretHolder the app's secrets in local mode (the executor's SecurityManager).
+     *     Null in the NodeManager, where the secrets arrive through {@link #registerAppSecret}.
+     */
+    public void start(Map<String, String> conf, int port, boolean ownsPageablePool,
+                      SecretKeyHolder secretHolder) throws IOException {
         // RessChunkFetchHandler replaces the chunk-fetch handler Spark installs only when
         // chunkFetchHandlerThreadsPercent > 0; inject it before TransportConf reads the map.
         conf = new HashMap<>(conf);
@@ -212,14 +234,28 @@ public class RessShuffleService {
             PinnedMemoryPool.initialize(pinnedPoolSize);
         }
 
+
+        SecretKeyHolder authHolder = null;
+        List<TransportServerBootstrap> serverBootstraps = new ArrayList<>();
+        if (ressConf.authenticate()) {
+            if (secretHolder != null) {
+                authHolder = secretHolder;
+            } else {
+                secretManager = new ShuffleSecretManager();
+                authHolder = secretManager;
+            }
+            serverBootstraps.add(new AuthServerBootstrap(transportConf, authHolder));
+        }
+        LOG.info("[RESS] authentication " + (authHolder != null ? "enabled" : "disabled"));
+
         activeHandler = new RessBlockHandler(
-            store, fileManager, serve, transportConf, ressConf, nvtx);
+            store, fileManager, serve, transportConf, ressConf, nvtx, authHolder);
         LOG.info(String.format(
             "[RESS] Starting, pinned=%d", pinnedPoolSize));
 
         TransportContext context =
             new RessTransportContext(transportConf, activeHandler, true, nvtx);
-        server = context.createServer(port, Collections.emptyList());
+        server = context.createServer(port, serverBootstraps);
         LOG.info("[RESS] Started on port " + server.getPort());
 
         startMemoryLogger();
@@ -400,6 +436,23 @@ public class RessShuffleService {
 
     public long getRpcCount() {
         return activeHandler != null ? activeHandler.getRpcCount() : 0;
+    }
+
+    /** Record {@code appId}'s secret (YARN initializeApplication). No-op unless the service
+     *  started with {@code spark.authenticate} on and no secret holder. */
+    public void registerAppSecret(String appId, String secret) {
+        ShuffleSecretManager m = secretManager;
+        if (m != null) {
+            m.registerApp(appId, secret);
+        }
+    }
+
+    /** Forget {@code appId}'s secret (YARN stopApplication). */
+    public void unregisterAppSecret(String appId) {
+        ShuffleSecretManager m = secretManager;
+        if (m != null) {
+            m.unregisterApp(appId);
+        }
     }
 
     /** Drop all map output for an app (YARN stopApplication). No-op before start(). */

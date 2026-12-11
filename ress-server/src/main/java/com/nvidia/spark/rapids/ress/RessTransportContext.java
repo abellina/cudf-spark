@@ -25,8 +25,10 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.channel.socket.SocketChannel;
 
 import org.apache.spark.network.TransportContext;
+import org.apache.spark.network.client.TransportClient;
 import org.apache.spark.network.server.ChunkFetchRequestHandler;
 import org.apache.spark.network.server.RpcHandler;
+import org.apache.spark.network.server.StreamManager;
 import org.apache.spark.network.server.TransportChannelHandler;
 import org.apache.spark.network.util.TransportConf;
 
@@ -50,11 +52,13 @@ public class RessTransportContext extends TransportContext {
     private static final Logger LOG = Logger.getLogger(RessTransportContext.class.getName());
 
     private final RessNvtx nvtx;
+    private final StreamManager streamManager;
 
     public RessTransportContext(TransportConf conf, RpcHandler rpcHandler,
                                 boolean closeIdleConnections, RessNvtx nvtx) {
         super(conf, rpcHandler, closeIdleConnections, false);
         this.nvtx = nvtx;
+        this.streamManager = rpcHandler.getStreamManager();
     }
 
     /**
@@ -64,7 +68,7 @@ public class RessTransportContext extends TransportContext {
     public TransportChannelHandler initializeServerPipeline(SocketChannel channel,
                                                             RpcHandler channelRpcHandler) {
         TransportChannelHandler ch = initializeBaseServerPipeline(channel, channelRpcHandler);
-        installAsyncChunkFetchHandler(channel.pipeline());
+        installAsyncChunkFetchHandler(channel.pipeline(), ch.getClient());
         installStreamRequestHandler(channel.pipeline());
         return ch;
     }
@@ -137,7 +141,7 @@ public class RessTransportContext extends TransportContext {
     }
 
     /** Replace Spark's "chunkFetchHandler" with the async wrapper; throws if it is missing. */
-    private void installAsyncChunkFetchHandler(ChannelPipeline pipeline) {
+    private void installAsyncChunkFetchHandler(ChannelPipeline pipeline, TransportClient client) {
         ChannelHandler existing = pipeline.get("chunkFetchHandler");
         if (!(existing instanceof ChunkFetchRequestHandler)) {
             // RessShuffleService.start requires chunkFetchHandlerThreadsPercent > 0, so Spark
@@ -148,7 +152,7 @@ public class RessTransportContext extends TransportContext {
         }
         ChunkFetchRequestHandler fallback = (ChunkFetchRequestHandler) existing;
         pipeline.replace("chunkFetchHandler", "ressChunkFetchHandler",
-            new RessChunkFetchHandler(fallback, nvtx));
+            new RessChunkFetchHandler(fallback, nvtx, client, streamManager));
         LOG.info("[RESS] swapped Spark's ChunkFetchRequestHandler for "
             + "RessChunkFetchHandler — async push path active");
     }
