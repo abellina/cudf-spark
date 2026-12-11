@@ -45,6 +45,7 @@ import org.apache.spark.executor.ShuffleWriteMetrics
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.io.CompressionCodec
 import org.apache.spark.network.buffer.ManagedBuffer
+import org.apache.spark.network.sasl.SecretKeyHolder
 import org.apache.spark.serializer.SerializerManager
 import org.apache.spark.shuffle.{ShuffleWriter, _}
 import org.apache.spark.shuffle.api._
@@ -2140,6 +2141,16 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
     }
   }
 
+  /**
+   * The app's secret for RESS connections when spark.authenticate is on, else null. RESS checks
+   * it the way Spark's shuffle service does: the NodeManager receives it from YARN at
+   * initializeApplication, and local mode uses this SecurityManager directly.
+   */
+  private def ressSecretHolder: SecretKeyHolder = {
+    val securityManager = SparkEnv.get.securityManager
+    if (securityManager.isAuthenticationEnabled()) securityManager else null
+  }
+
   private def startLocalRessServiceIfNeeded(): Option[RessShuffleService] = synchronized {
     if (isDriver || !rapidsConf.ressEnabled || !rapidsConf.ressLocalModeEnabled) {
       None
@@ -2172,7 +2183,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
 
           // The pageable pool belongs to the executor's process, not to the local RESS.
           val service = new RessShuffleService()
-          service.start(serviceConf, rapidsConf.ressLocalModePort, false)
+          service.start(serviceConf, rapidsConf.ressLocalModePort, false, ressSecretHolder)
           // RESS files are placed by this executor's DiskBlockManager.getFile, which creates
           // its sub-directories under its own lock; RESS creates no directory.
           val dbm = SparkEnv.get.blockManager.diskBlockManager
@@ -2226,7 +2237,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
           createRessSubDirs()
           logInfo(s"[RESS] initializing handoff client -> $host:$port")
           val client = new RessClient(
-            host, port, conf.getAppId, SparkEnv.get.executorId, confMap)
+            host, port, conf.getAppId, SparkEnv.get.executorId, confMap, ressSecretHolder)
           Some(client)
       }
     } else {

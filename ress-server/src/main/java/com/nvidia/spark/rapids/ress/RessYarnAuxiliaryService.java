@@ -20,6 +20,8 @@ import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
@@ -29,6 +31,7 @@ import org.apache.hadoop.yarn.server.api.AuxiliaryService;
 import org.apache.hadoop.yarn.server.api.ContainerInitializationContext;
 import org.apache.hadoop.yarn.server.api.ContainerTerminationContext;
 import org.apache.spark.network.server.RpcHandler;
+import org.apache.spark.network.util.JavaUtils;
 
 import com.nvidia.spark.rapids.ress.metrics.RessMetrics2Source;
 import com.nvidia.spark.rapids.ress.metrics.RessThroughputMetrics;
@@ -113,11 +116,41 @@ public class RessYarnAuxiliaryService extends AuxiliaryService {
         }
     }
 
-    /** No per-app setup: executors register via {@code RegisterExecutor}. */
+    /**
+     * Record the app's secret for authentication. Spark's ExecutorRunnable sends it as the
+     * service data of the aux service named by {@code spark.shuffle.service.name}, so that must
+     * name this service. The data is the secret itself, or, with
+     * {@code spark.yarn.shuffle.server.recovery.disabled}, a JSON object with a "secret" field.
+     */
     @Override
     public void initializeApplication(ApplicationInitializationContext context) {
-        LOG.info("[RESS-aux] initializeApplication "
-            + context.getApplicationId());
+        String appId = context.getApplicationId().toString();
+        LOG.info("[RESS-aux] initializeApplication " + appId);
+        try {
+            String secret = appSecret(context.getApplicationDataForService());
+            if (secret != null) {
+                inner.registerAppSecret(appId, secret);
+            }
+        } catch (Throwable t) {
+            LOG.warning("[RESS-aux] registering the secret failed for " + appId
+                + ": " + t.getMessage());
+        }
+    }
+
+    private static final Pattern JSON_SECRET =
+        Pattern.compile("\"secret\"\\s*:\\s*\"([^\"]*)\"");
+
+    /** The secret in {@code serviceData}, or null when there is none (authentication off). */
+    static String appSecret(ByteBuffer serviceData) {
+        if (serviceData == null || !serviceData.hasRemaining()) {
+            return null;
+        }
+        String payload = JavaUtils.bytesToString(serviceData.duplicate());
+        if (!payload.startsWith("{")) {
+            return payload;
+        }
+        Matcher m = JSON_SECRET.matcher(payload);
+        return m.find() ? m.group(1) : null;
     }
 
     /** Drop map outputs and imported peer mempools for the app. Idempotent. */
@@ -142,6 +175,7 @@ public class RessYarnAuxiliaryService extends AuxiliaryService {
             LOG.warning("[RESS-aux] destroyPeerPoolsForApp failed for " + appId
                 + ": " + t.getMessage());
         }
+        inner.unregisterAppSecret(appId);
     }
 
     @Override

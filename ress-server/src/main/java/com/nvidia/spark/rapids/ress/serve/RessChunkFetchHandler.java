@@ -24,16 +24,17 @@ import com.nvidia.spark.rapids.ress.metrics.RessStall;
 import com.nvidia.spark.rapids.ress.metrics.RessNvtx;
 
 import io.netty.channel.ChannelFutureListener;
-import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 
 import org.apache.spark.network.buffer.ManagedBuffer;
+import org.apache.spark.network.client.TransportClient;
 import org.apache.spark.network.protocol.ChunkFetchFailure;
 import org.apache.spark.network.protocol.ChunkFetchRequest;
 import org.apache.spark.network.protocol.ChunkFetchSuccess;
 import org.apache.spark.network.protocol.StreamChunkId;
 import org.apache.spark.network.server.ChunkFetchRequestHandler;
+import org.apache.spark.network.server.StreamManager;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -49,7 +50,6 @@ import java.util.logging.Logger;
  * <p>Out-of-order responses are safe: Spark's client matches responses by {@link StreamChunkId}.
  * Streams not in the registry are delegated to Spark's {@link ChunkFetchRequestHandler}.
  */
-@Sharable
 public class RessChunkFetchHandler extends SimpleChannelInboundHandler<ChunkFetchRequest> {
 
     private static final Logger LOG = Logger.getLogger(RessChunkFetchHandler.class.getName());
@@ -87,9 +87,17 @@ public class RessChunkFetchHandler extends SimpleChannelInboundHandler<ChunkFetc
     /** Serve blocked on the producer for at least this long -> report a stall. */
     private static final long SERVE_PRODUCE_WAIT_LOG_MS = 50L;
 
-    public RessChunkFetchHandler(ChunkFetchRequestHandler fallback, RessNvtx nvtx) {
+    /** The channel's client: its id is the app the connection authenticated as, if any. */
+    private final TransportClient client;
+    /** Holds each stream's app, for the authorization check Spark's handler makes. */
+    private final StreamManager streamManager;
+
+    public RessChunkFetchHandler(ChunkFetchRequestHandler fallback, RessNvtx nvtx,
+                                 TransportClient client, StreamManager streamManager) {
         this.fallback = fallback;
         this.nvtx = nvtx;
+        this.client = client;
+        this.streamManager = streamManager;
     }
 
     @Override
@@ -107,6 +115,15 @@ public class RessChunkFetchHandler extends SimpleChannelInboundHandler<ChunkFetc
                     "[RESS] no async stream registered for streamId=" + streamId
                         + " chunkIndex=" + chunkIndex));
             }
+            return;
+        }
+
+        // Spark's ChunkFetchRequestHandler makes this check for the streams it serves: with
+        // authentication on, only a connection authenticated as the stream's app may read it.
+        try {
+            streamManager.checkAuthorization(client, streamId);
+        } catch (SecurityException | IllegalArgumentException e) {
+            ctx.writeAndFlush(new ChunkFetchFailure(id, e.getMessage()));
             return;
         }
 

@@ -299,6 +299,18 @@ public final class RessFetchHandoffRegistry implements AutoCloseable {
         return streams.get(streamId);
     }
 
+    /** The app of stream {@code streamId}, or null if there is no such stream. */
+    String streamAppId(long streamId) {
+        HandoffStream stream = streams.get(streamId);
+        return stream == null ? null : stream.req.appId;
+    }
+
+    /** The app of in-flight batch {@code batchId}, or null if there is no such batch. */
+    String batchAppId(long batchId) {
+        HandoffBatch b = inflight.get(batchId);
+        return b == null ? null : b.appId;
+    }
+
     void setDecoder(HandoffStream stream, ChunkDecoder decoder) {
         if (stream == null) {
             if (decoder != null) {

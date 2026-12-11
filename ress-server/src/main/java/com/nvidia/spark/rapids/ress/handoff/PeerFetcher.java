@@ -34,7 +34,6 @@ import org.apache.spark.network.buffer.NioManagedBuffer;
 import org.apache.spark.network.client.ChunkReceivedCallback;
 import org.apache.spark.network.client.RpcResponseCallback;
 import org.apache.spark.network.client.TransportClient;
-import org.apache.spark.network.client.TransportClientFactory;
 import org.apache.spark.network.shuffle.protocol.BlockTransferMessage;
 import org.apache.spark.network.shuffle.protocol.FetchShuffleBlocks;
 import org.apache.spark.network.shuffle.protocol.StreamHandle;
@@ -51,15 +50,15 @@ final class PeerFetcher {
     private static final boolean STRIPE_CHUNKS   = RessShuffleService.getConf().fetchStripeChunks();
     private static final String  NOT_READY_MARKER = "[RESS_NOT_READY]";
     private final FetchGate fetchGate;
-    private final TransportClientFactory proxyClientFactory;
+    private final RessPeerClients peerClients;
 
-    PeerFetcher(FetchGate fetchGate, TransportClientFactory proxyClientFactory) {
+    PeerFetcher(FetchGate fetchGate, RessPeerClients peerClients) {
         this.fetchGate = fetchGate;
-        this.proxyClientFactory = proxyClientFactory;
+        this.peerClients = peerClients;
     }
 
     void close() {
-        try { proxyClientFactory.close(); } catch (Throwable ignored) {}
+        try { peerClients.close(); } catch (Throwable ignored) {}
     }
 
     private CompletableFuture<ArrayList<CompletableFuture<ManagedBuffer>>>
@@ -89,7 +88,7 @@ final class PeerFetcher {
             // round trip, and the wait for the first chunk to actually arrive. Stream open is ~84%
             // of all gather time and most of it was unattributed.
             final long connStartNs = System.nanoTime();
-            TransportClient sourceClient = proxyClientFactory.createClient(host, port);
+            TransportClient sourceClient = peerClients.forApp(req.appId).createClient(host, port);
             final long connMs = (System.nanoTime() - connStartNs) / 1_000_000L;
             final long rpcStartNs = System.nanoTime();
             final AtomicBoolean firstChunkLogged =
@@ -124,7 +123,7 @@ final class PeerFetcher {
                         }
                         for (int c = 0; c < n; c++) {
                             final int cc = c;
-                            fetchChunkGatedWithRetry(sourceClient, host, port, taskId, streamHandle.streamId, cc, startNs,
+                            fetchChunkGatedWithRetry(sourceClient, req.appId, host, port, taskId, streamHandle.streamId, cc, startNs,
                                 new ChunkReceivedCallback() {
                                     @Override
                                     public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
@@ -186,7 +185,7 @@ final class PeerFetcher {
         final long startNs = System.nanoTime();
         fetchGate.submit(gatePermit, () -> {
           try {
-            TransportClient sourceClient = proxyClientFactory.createClient(host, port);
+            TransportClient sourceClient = peerClients.forApp(req.appId).createClient(host, port);
             sourceClient.sendRpc(req.toByteBuffer(), new RpcResponseCallback() {
                 @Override
                 public void onSuccess(ByteBuffer response) {
@@ -410,7 +409,7 @@ final class PeerFetcher {
         }
         return false;
     }
-    private void fetchChunkGatedWithRetry(TransportClient client, String host, int port,
+    private void fetchChunkGatedWithRetry(TransportClient client, String appId, String host, int port,
                                           long taskId, long streamId, int c,
                                           long startNs, ChunkReceivedCallback finalCb) {
         long deadline = RessBlockHandler.CHUNK_FUTURE_TIMEOUT_MS;
@@ -442,7 +441,7 @@ final class PeerFetcher {
                 TransportClient via = client;
                 if (STRIPE_CHUNKS) {
                     try {
-                        TransportClient pooled = proxyClientFactory.createClient(host, port);
+                        TransportClient pooled = peerClients.forApp(appId).createClient(host, port);
                         if (pooled != null && pooled.isActive()) via = pooled;
                     } catch (Exception e) {
                         if (e instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -470,7 +469,7 @@ final class PeerFetcher {
                         if (isNotReady(e)) {
                             RessGauges.incFetchNotReadyRetry();
                             RessFutures.TIMEOUT_SCHEDULER.schedule(
-                                () -> fetchChunkGatedWithRetry(client, host, port, taskId, streamId, c, startNs, finalCb),
+                                () -> fetchChunkGatedWithRetry(client, appId, host, port, taskId, streamId, c, startNs, finalCb),
                                 GATE_RETRY_MS, TimeUnit.MILLISECONDS);
                         } else {
                             finalCb.onFailure(idx, e);

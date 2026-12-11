@@ -410,7 +410,7 @@ public class RessServeHandler {
                 Channel fetchChan = client.getChannel();
                 Iterator<ManagedBuffer> iter = cleanupSafeAsyncStreamIterator(
                     capturedCfs, appId, shuffleId, mapIds, starts, ends);
-                long streamId = owner.registerLazyStream(iter, fetchChan);
+                long streamId = owner.registerLazyStream(appId, iter, fetchChan);
                 if (LOG.isLoggable(Level.FINE)) {
                     LOG.fine(String.format(
                         "[RESS_PROTO] serve stream registered app=%s shuffle=%d stream=%d "
