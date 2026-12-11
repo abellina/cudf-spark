@@ -412,6 +412,12 @@ public final class MultiTierManagedBuffer extends ManagedBuffer {
     return new MultiSegmentRegion(chunks, this::fireOnRelease, sendLog ? sendStats : null);
   }
 
+  // Spark 4.0 ManagedBuffer API (no @Override: absent in Spark 3.5). Called only with
+  // spark.ssl.rpc.enabled; RESS does not support SSL RPC.
+  public Object convertToNettyForSsl() {
+    throw new UnsupportedOperationException("[RESS] SSL RPC (spark.ssl.rpc.enabled) is not supported");
+  }
+
   private void materializeInto(ByteBuffer buf) throws IOException {
     for (BodyChunk c : chunks) {
       c.readInto(buf);
