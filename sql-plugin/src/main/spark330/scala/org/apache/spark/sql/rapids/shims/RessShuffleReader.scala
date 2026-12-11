@@ -1015,7 +1015,8 @@ class RessShuffleReader[K, C](
     try {
       val info = ai.rapids.cudf.Cuda.memGetInfo()
       val rmm = ai.rapids.cudf.Rmm.getTotalBytesAllocated
-      val pinUsed = ai.rapids.cudf.PinnedMemoryPool.getAllocatedSize
+      // TODO: PinnedMemoryPool.getAllocatedSize is not in cudf; -1 until it is.
+      val pinUsed = -1L // ai.rapids.cudf.PinnedMemoryPool.getAllocatedSize
       val pinTot = ai.rapids.cudf.PinnedMemoryPool.getTotalPoolSizeBytes
       s"devFreeMiB=${info.free >> 20} devTotalMiB=${info.total >> 20} " +
         s"rmmMiB=${rmm >> 20} pinnedMiB=${pinUsed >> 20}/${pinTot >> 20}"

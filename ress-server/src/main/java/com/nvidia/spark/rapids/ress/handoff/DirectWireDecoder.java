@@ -249,13 +249,14 @@ final class DirectWireDecoder implements ChunkDecoder {
                     pinned = HostMemoryBuffer.allocate(layout.actualBytes, false);
                     pageable = true;
                     long n = PAGEABLE_FALLBACKS.incrementAndGet();
+                    // TODO: PinnedMemoryPool.getAllocatedSize is not in cudf; -1 until it is.
                     if (n == 1L || n % 100L == 0L) {
                         LOG.warning(String.format(
                             "[RESS_HANDOFF] pinned pool exhausted, decode buffer fell back to "
                                 + "PAGEABLE bytes=%d count=%d pinnedUsedMiB=%d/%d -- delivery now "
                                 + "pays a stream sync per accept",
                             layout.actualBytes, n,
-                            PinnedMemoryPool.getAllocatedSize() >> 20,
+                            -1L, // PinnedMemoryPool.getAllocatedSize() >> 20,
                             PinnedMemoryPool.getTotalPoolSizeBytes() >> 20));
                     }
                 }

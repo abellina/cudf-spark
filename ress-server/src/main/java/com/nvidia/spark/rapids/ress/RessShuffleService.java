@@ -302,7 +302,8 @@ public class RessShuffleService {
     /** Always-on: pool saturation, pinned used/max, imported device bytes, ingest waiters. */
     private void logAccounting() {
         try {
-            long pinUsedMiB = PinnedMemoryPool.getAllocatedSize() >> 20;
+            // TODO: PinnedMemoryPool.getAllocatedSize is not in cudf; -1 until it is.
+            long pinUsedMiB = -1L; // PinnedMemoryPool.getAllocatedSize() >> 20;
             long pinMaxMiB = PinnedMemoryPool.getTotalPoolSizeBytes() >> 20;
             String handoffLive = activeHandler instanceof RessBlockHandler
                 ? ((RessBlockHandler) activeHandler).handoffSnapshot()
@@ -339,6 +340,8 @@ public class RessShuffleService {
             long maxNettyPinned = RessMetrics.observeNettyPinnedDirect(nettyPinnedDirect);
 
             RessMetrics.Snapshot s = RessMetrics.snapshot();
+            // TODO: PinnedMemoryPool.getAllocatedSize/getMaxAllocatedSize are not in cudf;
+            // -1 until they are.
             LOG.info(String.format(
                 "[RESS] mem ressPinned=usage:%dMiB peak:%dMiB configured:%dMiB poolMax:%dMiB " +
                 "pageableCompressed=usage:%dMiB peak:%dMiB limit:%dMiB " +
@@ -346,8 +349,8 @@ public class RessShuffleService {
                 "compressInFlight=%d compressQueued=%d " +
                 "nettyPinned=%d/%dMiB(cur/max) " +
                 "tier=[mem:%d/%dMiB disk:%d/%dMiB raw:%d/%dMiB]",
-                PinnedMemoryPool.getAllocatedSize() >> 20,
-                PinnedMemoryPool.getMaxAllocatedSize() >> 20,
+                -1L, // PinnedMemoryPool.getAllocatedSize() >> 20,
+                -1L, // PinnedMemoryPool.getMaxAllocatedSize() >> 20,
                 configuredPinnedPoolSize >> 20,
                 PinnedMemoryPool.getTotalPoolSizeBytes() >> 20,
                 storeLong(store, RessMapOutputStore::getPageableCompressedLiveBytes) >> 20,
