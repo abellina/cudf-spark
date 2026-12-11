@@ -109,6 +109,7 @@ public final class RessConf {
         ressKey("emitThreads");
     private static final String FALLBACK_PORT_KEY = "spark.shuffle.service.port";
     private static final String AUTHENTICATE_KEY = "spark.authenticate";
+    private static final String IPC_SOCKET_DIR_KEY = ressKey("ipc.socketDir");
     private static final String FETCH_CHUNK_EST_KEY =
         ressKey("fetchChunkEstimateBytes");
     private static final String FETCH_LOG_MS_KEY =
@@ -447,6 +448,12 @@ public final class RessConf {
      *  service does: in the NodeManager from yarn-site.xml, in local mode from the app's conf. */
     public boolean authenticate() {
         return boolConf(AUTHENTICATE_KEY, "false");
+    }
+
+    /** Directory of the AF_UNIX socket executors send their GPU mempool fd to (default /tmp).
+     *  Executors must be able to search it. */
+    public String ipcSocketDir() {
+        return resolve(IPC_SOCKET_DIR_KEY, "/tmp");
     }
 
     /** Bind port: {@link #PORT_KEY} > {@link #FALLBACK_PORT_KEY} (ESS) > {@code defaultPort}. */

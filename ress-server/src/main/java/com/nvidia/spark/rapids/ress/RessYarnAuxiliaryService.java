@@ -86,6 +86,7 @@ public class RessYarnAuxiliaryService extends AuxiliaryService {
             port, ressConf.size()));
 
         inner.start(ressConf, port);
+        inner.startPoolFdReceiver();
 
         LOG.info(String.format(
             "[RESS-aux] RessShuffleService bound on port %d", inner.getPort()));

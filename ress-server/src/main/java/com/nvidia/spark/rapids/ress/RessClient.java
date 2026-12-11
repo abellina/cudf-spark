@@ -165,21 +165,20 @@ public class RessClient implements Closeable {
         removeBlocks(shuffleId, new long[] {-1L});
     }
 
-    /** Bootstrap the mempool IPC channel: RESS binds an AF_UNIX receiver at {@code socketPath} and
-     *  acks; the executor then sends the pool fd via SCM_RIGHTS. */
-    public CompletableFuture<OpenIpcPoolAck> openIpcPool(
-            String socketPath, int cudaDeviceId)
+    /** Register this executor's mempool with RESS. The reply carries the nonce and socket path
+     *  to send the exported pool fd with ({@code IpcMemUtils.sendFd}). */
+    public CompletableFuture<OpenIpcPoolAck> openIpcPool(int cudaDeviceId)
             throws IOException, InterruptedException {
         if (closed.get()) throw new IllegalStateException("RessClient is closed");
         CompletableFuture<OpenIpcPoolAck> future = new CompletableFuture<>();
         if (directHandler != null) {
-            future.complete(new OpenIpcPoolAck());
+            future.complete(new OpenIpcPoolAck(new byte[0], ""));
             return future;
         }
         TransportClient c = getOrCreateConnection();
         // YARN sets CONTAINER_ID for every container; the NM destroys this executor's imported
         // pool when that container stops.
-        OpenIpcPoolRequest req = new OpenIpcPoolRequest(appId, execId, socketPath, cudaDeviceId,
+        OpenIpcPoolRequest req = new OpenIpcPoolRequest(appId, execId, cudaDeviceId,
             System.getenv("CONTAINER_ID"));
         c.sendRpc(req.encode(), replyTo(future, OpenIpcPoolAck::decode));
         return future;

@@ -16,10 +16,10 @@
 
 package org.apache.spark.shuffle.sort.io
 
-import java.io.File
-import java.util.{Map => JMap, Optional, UUID}
+import java.util.{Map => JMap, Optional}
 
-import com.nvidia.spark.rapids.ress.{RessClient, RessIpc, RessRmmPool}
+import com.nvidia.spark.rapids.jni.IpcMemUtils
+import com.nvidia.spark.rapids.ress.{RessClient, RessRmmPool}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -32,29 +32,16 @@ import org.apache.spark.shuffle.api.{ShuffleExecutorComponents, ShuffleMapOutput
  * RessClient owns the underlying connection and background push threads.
  */
 class RessShuffleExecutorComponents(
-                                     ressClient: RessClient,
-                                     ipcSocketDir: String) extends ShuffleExecutorComponents with Logging {
+                                     ressClient: RessClient) extends ShuffleExecutorComponents with Logging {
 
   /** Cached: true if RESS has imported our mempool fd. Set on first map task. */
   @volatile private var ipcBootstrapped: Boolean = false
 
-  private def buildSocketPath(pid: Int, appHash: Int, execHash: Int): String = {
-    val dir = new File(ipcSocketDir)
-    if (!dir.isDirectory && !dir.mkdirs()) {
-      throw new IllegalStateException(s"[RESS] failed to create IPC socket directory $dir")
-    }
-    if (!dir.isDirectory) {
-      throw new IllegalStateException(s"[RESS] IPC socket path is not a directory: $dir")
-    }
-    val nonce = UUID.randomUUID().toString.replace("-", "")
-    new File(dir, s"ress-ipcfd-$pid-$appHash-$execHash-$nonce.sock").getPath
-  }
-
   /**
-   * Bootstrap the GPU mempool IPC channel using the NVIDIA helper_multiprocess
-   * SCM_RIGHTS pattern: pick an AF_UNIX socket path, tell RESS to bind a receiver
-   * there (await ack), then sendmsg(SCM_RIGHTS) the pool fd to that path. RESS
-   * recvs and imports asynchronously. Idempotent.
+   * Hand RESS this executor's GPU mempool. OpenIpcPool goes over the RESS RPC (authenticated
+   * when spark.authenticate is on) and returns a one-time nonce and RESS's fd socket path; the
+   * exported pool fd is then sent to that socket with the nonce, and RESS imports it only for
+   * this registration. RESS imports asynchronously. Idempotent.
    */
   def bootstrapIpcOnce(): Unit = if (!ipcBootstrapped) synchronized {
     if (!ipcBootstrapped) {
@@ -73,17 +60,14 @@ class RessShuffleExecutorComponents(
           "[RESS] no RMM async-IPC pool handle. Did you set " +
           "spark.rapids.memory.gpu.pool=async-ipc?")
       }
-      val fd = ai.rapids.cudf.Cuda.memPoolExportToPosixFd(pool)
       val cudaDev = ai.rapids.cudf.Cuda.getDevice
-      val pid = new java.io.File("/proc/self").getCanonicalFile.getName.toInt
-      val appHash = ressClient.appId.hashCode & 0xffff
-      val execHash = ressClient.execId.hashCode & 0xffff
-      val socketPath = buildSocketPath(pid, appHash, execHash)
+      val ack = ressClient.openIpcPool(cudaDev).get()
+      // Exported after the reply, so a failed OpenIpcPool leaves no fd open. sendFd closes it
+      // once RESS holds its own copy.
+      val fd = ai.rapids.cudf.Cuda.memPoolExportToPosixFd(pool)
       logInfo(s"[RESS] OpenIpcPool app=${ressClient.appId} exec=${ressClient.execId} " +
-        s"pid=$pid fd=$fd dev=$cudaDev " +
-        s"pool=0x${java.lang.Long.toHexString(pool)} socket=$socketPath")
-      ressClient.openIpcPool(socketPath, cudaDev).get()
-      RessIpc.sendFdToPath(socketPath, fd)
+        s"fd=$fd dev=$cudaDev pool=0x${java.lang.Long.toHexString(pool)} socket=${ack.socketPath}")
+      IpcMemUtils.sendFd(ack.socketPath, ack.nonce, fd)
       ipcBootstrapped = true
     }
   }

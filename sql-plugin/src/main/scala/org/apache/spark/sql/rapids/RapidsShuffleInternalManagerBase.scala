@@ -2318,11 +2318,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
     maybeRessClient match {
       case Some(ressClient) =>
         logInfo(s"[RESS] using RessShuffleExecutorComponents")
-        val ipcSocketDir = sys.env.get("RESS_IPC_SOCKET_DIR")
-          .map(_.trim)
-          .filter(_.nonEmpty)
-          .getOrElse(rapidsConf.ressIpcSocketDir)
-        Some(new RessShuffleExecutorComponents(ressClient, ipcSocketDir))
+        Some(new RessShuffleExecutorComponents(ressClient))
       case None =>
         // Local-disk mode: check if user configured a different ShuffleDataIO plugin.
         val configuredPlugin = conf.get("spark.shuffle.sort.io.plugin.class", "")
