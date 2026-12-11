@@ -63,11 +63,21 @@ class RessShuffleExecutorComponents(
       val cudaDev = ai.rapids.cudf.Cuda.getDevice
       val ack = ressClient.openIpcPool(cudaDev).get()
       // Exported after the reply, so a failed OpenIpcPool leaves no fd open. sendFd closes it
-      // once RESS holds its own copy.
+      // once RESS holds its own copy; a failed send leaves it open, so it is closed here.
       val fd = ai.rapids.cudf.Cuda.memPoolExportToPosixFd(pool)
       logInfo(s"[RESS] OpenIpcPool app=${ressClient.appId} exec=${ressClient.execId} " +
         s"fd=$fd dev=$cudaDev pool=0x${java.lang.Long.toHexString(pool)} socket=${ack.socketPath}")
-      IpcMemUtils.sendFd(ack.socketPath, ack.nonce, fd)
+      try {
+        IpcMemUtils.sendFd(ack.socketPath, ack.nonce, fd)
+      } catch {
+        case t: Throwable =>
+          try {
+            IpcMemUtils.closeFd(fd)
+          } catch {
+            case c: Throwable => t.addSuppressed(c)
+          }
+          throw t
+      }
       ipcBootstrapped = true
     }
   }
