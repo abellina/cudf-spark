@@ -38,6 +38,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 import ai.rapids.cudf.Cuda;
+import ai.rapids.cudf.DeviceMemoryBuffer;
 import ai.rapids.cudf.HostMemoryBuffer;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
@@ -595,7 +596,11 @@ public class RessIngestHandler {
                         okSrcAttrs = ptrAttrs("src", peerDevPtr);
                         okDstAttrs = ptrAttrs("dst", pbuf.getAddress());
                     }
-                    IpcMemUtils.copyDeviceToHost(pbuf.getAddress(), peerDevPtr, req.totalBytes);
+                    // Wraps the imported pointer without owning it: close frees nothing.
+                    try (DeviceMemoryBuffer src =
+                             DeviceMemoryBuffer.fromRmm(peerDevPtr, req.totalBytes, 0L)) {
+                        pbuf.copyFromMemoryBuffer(0L, src, 0L, req.totalBytes, Cuda.DEFAULT_STREAM);
+                    }
                 } finally { nvtx.pop(); }
                 RessGauges.addIngest(req.totalBytes);
             }

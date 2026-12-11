@@ -28,7 +28,6 @@ import com.nvidia.spark.rapids.ress.metrics.RessLife;
 
 import com.nvidia.spark.rapids.ress.rpc.*;
 
-import com.nvidia.spark.rapids.jni.IpcMemUtils;
 import io.netty.channel.Channel;
 import org.apache.spark.network.buffer.ManagedBuffer;
 import org.apache.spark.network.client.RpcResponseCallback;
@@ -44,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 import ai.rapids.cudf.Cuda;
+import ai.rapids.cudf.DeviceMemoryBuffer;
 import ai.rapids.cudf.HostMemoryBuffer;
 import java.util.logging.Level;
 import java.util.Arrays;
@@ -811,10 +811,10 @@ public class RessFetchHandler {
         try {
             Cuda.setDevice(devId);
             if (directPointer) {
-                IpcMemUtils.copyHostToDevice(directDevicePtr + req.destOffset, pinned.getAddress(), actual);
+                copyToDevice(directDevicePtr + req.destOffset, pinned, actual);
             } else {
                 ImportedIpcPool peerPool = poolF.get();
-                copyH2DWithImportRetry(req, peerPool, pinned.getAddress(), actual, devId,
+                copyH2DWithImportRetry(req, peerPool, pinned, actual, devId,
                     b.pageable);
             }
             // DELIVERY BARRIER (spec 008, research R8). Do not reply OK until the batch's bytes
@@ -856,10 +856,20 @@ public class RessFetchHandler {
                 "H2D failed: " + t.getMessage()).encode());
         }
     }
+    /**
+     * Synchronous host-to-device copy of the first {@code length} bytes of {@code src} to
+     * {@code devPtr}. The device buffer only wraps {@code devPtr}: closing it frees nothing.
+     */
+    private static void copyToDevice(long devPtr, HostMemoryBuffer src, long length) {
+        try (DeviceMemoryBuffer dst = DeviceMemoryBuffer.fromRmm(devPtr, length, 0L)) {
+            dst.copyFromMemoryBuffer(0L, src, 0L, length, Cuda.DEFAULT_STREAM);
+        }
+    }
+
     private void copyH2DWithImportRetry(
             AcceptIntoRequest req,
             ImportedIpcPool peerPool,
-            long pinnedAddress,
+            HostMemoryBuffer src,
             long actual,
             int devId,
             boolean pageableSrc) throws Exception {
@@ -876,9 +886,8 @@ public class RessFetchHandler {
                     "[RESS_IPC_IMPORT] path=h2d app=%s exec=%s stream=%d batch=%d pool=0x%x "
                         + "ptr=0x%x attempt=%d src=%s srcAddr=0x%x bytes=%d",
                     req.appId, req.execId, req.streamId, req.batchId, peerPool.handle(), peerDevPtr,
-                    attempt, pageableSrc ? "pageable" : "pinned", pinnedAddress, actual));
-                IpcMemUtils.copyHostToDevice(
-                    peerDevPtr + req.destOffset, pinnedAddress, actual);
+                    attempt, pageableSrc ? "pageable" : "pinned", src.getAddress(), actual));
+                copyToDevice(peerDevPtr + req.destOffset, src, actual);
                 Cuda.DEFAULT_STREAM.sync();
                 long h2dDoneNs = System.nanoTime();
                 return;
