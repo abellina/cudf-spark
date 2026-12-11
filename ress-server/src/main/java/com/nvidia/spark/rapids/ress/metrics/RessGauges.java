@@ -349,7 +349,8 @@ public final class RessGauges {
 
         NvtxSampler.register(elapsedSeconds -> {
             try {
-                pinnedUsedMB.sample(Math.max(0L, PinnedMemoryPool.getAllocatedSize()) >> 20);
+                // TODO: PinnedMemoryPool.getAllocatedSize is not in cudf; not sampled until it is.
+                // pinnedUsedMB.sample(Math.max(0L, PinnedMemoryPool.getAllocatedSize()) >> 20);
                 pinnedTotalMB.sample(Math.max(0L, PinnedMemoryPool.getTotalPoolSizeBytes()) >> 20);
                 LongSupplier used = pageableUsedBytes;
                 LongSupplier limit = pageableLimitBytes;
