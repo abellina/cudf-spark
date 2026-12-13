@@ -101,8 +101,11 @@ public final class RessFileManager {
         return perExec == null ? null : perExec.get(execId);
     }
 
-    private static String cdataName(int shuffleId, long mapId, int batchIndex) {
-        return "shuffle_" + shuffleId + "_" + mapId + "_b" + batchIndex + ".cdata";
+    /** The attempt is in the name: under spark.shuffle.useOldFetchProtocol=true every attempt of
+     *  a map has the same mapId, and on one executor two attempts would share the files. */
+    private static String cdataName(int shuffleId, long mapId, long attemptId, int batchIndex) {
+        return "shuffle_" + shuffleId + "_" + mapId + "_a" + attemptId + "_b" + batchIndex
+            + ".cdata";
     }
 
     /** Where the executor's DiskBlockManager would put {@code filename}. */
@@ -113,10 +116,10 @@ public final class RessFileManager {
     /** Path to the per-(map,batch) .cdata file; creates its sub-directory.
      *  @throws IllegalStateException if the executor never registered its dirs */
     File partFileCompressedBatch(String appId, String execId, int shuffleId,
-                                 long mapId, int batchIndex) {
+                                 long mapId, long attemptId, int batchIndex) {
         FileResolver r = lookupResolver(appId, execId);
         if (r != null) {
-            return r.getFile(cdataName(shuffleId, mapId, batchIndex));
+            return r.getFile(cdataName(shuffleId, mapId, attemptId, batchIndex));
         }
         ExecutorDirs d = lookup(appId, execId);
         if (d == null) {
@@ -125,7 +128,7 @@ public final class RessFileManager {
                 + "; the executor did not report its DiskBlockManager dirs "
                 + "(registerExecutorDirs)");
         }
-        File f = sparkPath(d, cdataName(shuffleId, mapId, batchIndex));
+        File f = sparkPath(d, cdataName(shuffleId, mapId, attemptId, batchIndex));
         f.getParentFile().mkdirs();
         return f;
     }
@@ -133,7 +136,7 @@ public final class RessFileManager {
     /** Delete a map's .cdata files. No-op once the app is removed (YARN / the executor own
      *  the dirs then). */
     void unlinkCdataFiles(String appId, String execId, int shuffleId,
-                           long mapId, int[] batchIndices) {
+                           long mapId, long attemptId, int[] batchIndices) {
         if (batchIndices == null) {
             return;
         }
@@ -143,7 +146,7 @@ public final class RessFileManager {
             return;
         }
         for (int b : batchIndices) {
-            String name = cdataName(shuffleId, mapId, b);
+            String name = cdataName(shuffleId, mapId, attemptId, b);
             File f = r != null ? r.getFile(name) : sparkPath(d, name);
             if (f.exists()) {
                 f.delete();

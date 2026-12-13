@@ -46,9 +46,9 @@ class RessFileManagerSuite extends AnyFunSuite {
       val asked = ArrayBuffer[String]()
       val fm = new RessFileManager()
       fm.registerExecutorFileResolver("app", "1", resolver(root, asked))
-      val f = fm.partFileCompressedBatch("app", "1", 3, 7L, 2)
-      assert(f == new File(root, "shuffle_3_7_b2.cdata"))
-      assert(asked == ArrayBuffer("shuffle_3_7_b2.cdata"))
+      val f = fm.partFileCompressedBatch("app", "1", 3, 7L, 11L, 2)
+      assert(f == new File(root, "shuffle_3_7_a11_b2.cdata"))
+      assert(asked == ArrayBuffer("shuffle_3_7_a11_b2.cdata"))
       assert(Option(root.listFiles()).forall(_.isEmpty))
     }
   }
@@ -57,15 +57,19 @@ class RessFileManagerSuite extends AnyFunSuite {
     withDir { root =>
       val fm = new RessFileManager()
       fm.registerExecutorFileResolver("app", "1", resolver(root, ArrayBuffer[String]()))
-      val f = fm.partFileCompressedBatch("app", "1", 3, 7L, 2)
+      val f = fm.partFileCompressedBatch("app", "1", 3, 7L, 11L, 2)
       assert(f.createNewFile())
-      fm.unlinkCdataFiles("app", "1", 3, 7L, Array(2))
+      val other = fm.partFileCompressedBatch("app", "1", 3, 7L, 12L, 2)
+      assert(other.createNewFile())
+      fm.unlinkCdataFiles("app", "1", 3, 7L, 11L, Array(2))
       assert(!f.exists())
+      // Another attempt of the same map keeps its file.
+      assert(other.exists())
     }
   }
 
   test("an unregistered executor fails") {
     val fm = new RessFileManager()
-    intercept[IllegalStateException](fm.partFileCompressedBatch("app", "9", 0, 0L, 0))
+    intercept[IllegalStateException](fm.partFileCompressedBatch("app", "9", 0, 0L, 0L, 0))
   }
 }

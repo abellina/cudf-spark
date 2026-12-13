@@ -114,8 +114,8 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
   }
 
   private def begin(s: Store, shuffleId: Int, offsets: Array[Long] = Offsets,
-                    isFinal: Boolean = true): MapOutputBatchWrite =
-    s.store.beginBatch(App, Exec, shuffleId, 0L, 0, isFinal, Parts, offsets, null)
+                    isFinal: Boolean = true, attemptId: Long = 1L): MapOutputBatchWrite =
+    s.store.beginBatch(App, Exec, shuffleId, 0L, attemptId, 0, isFinal, Parts, offsets, null)
 
   private def fill(w: MapOutputBatchWrite): Unit = {
     val slab = w.slab()
@@ -167,6 +167,60 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
       assert(m.compressedBytes() === Parts * PartBytes)
       s.store.removeShuffle(App, sh)
       eventually("file unlinked")(!file.exists())
+    }
+  }
+
+  // spark.shuffle.useOldFetchProtocol=true makes Spark's mapId the partition id, the same for
+  // every attempt of a map. A retried attempt used to get the failed attempt's MapOutputBatch:
+  // its slab, sized for the old batch, and its partition offsets. The D2H of the new batch then
+  // ran past the slab, when the new batch was larger than the old one, or split it at the old
+  // attempt's partition boundaries.
+  test("a newer attempt of a map replaces the older attempt's output") {
+    withStore() { s =>
+      val sh = shuffleIds.incrementAndGet()
+      val w1 = begin(s, sh, attemptId = 7L)
+      fill(w1)
+      w1.commit()
+      val m1 = map(s, sh)
+      eventually("attempt 7 sealed")(m1.isOutputDone)
+      val file1 = m1.cdataFile(0)
+      eventually("attempt 7 drained")(file1.exists())
+
+      // The retry's batch 0 is twice the size, at different partition boundaries.
+      val bigger = Array.tabulate(Parts + 1)(_ * 2L * PartBytes)
+      val w2 = begin(s, sh, offsets = bigger, attemptId = 9L)
+      assert(w2.slab().getLength === 2L * Parts * PartBytes)
+      val m2 = map(s, sh)
+      assert(m2 ne m1)
+      assert(m2.attemptId() === 9L)
+      assert(m1.isRemoved)
+      val file2 = m2.cdataFile(0)
+      assert(file2 != file1)
+      fill(w2)
+      w2.commit()
+      eventually("attempt 9 sealed")(m2.isOutputDone)
+      assert(!m2.isOutputFailed)
+      assert(m2.compressedBytes() === 2L * Parts * PartBytes)
+      eventually("attempt 7 file unlinked")(!file1.exists())
+      eventually("attempt 9 drained")(file2.exists() && file2.length() == m2.compressedBytes())
+      eventually("slabs returned")(budget.usedBytes() == 0L)
+      s.store.removeShuffle(App, sh)
+    }
+  }
+
+  test("a batch from an older attempt than the registered one is rejected") {
+    withStore() { s =>
+      val sh = shuffleIds.incrementAndGet()
+      val w = begin(s, sh, attemptId = 9L)
+      fill(w)
+      w.commit()
+      val m = map(s, sh)
+      eventually("sealed")(m.isOutputDone)
+      intercept[IllegalStateException](begin(s, sh, attemptId = 7L))
+      assert(map(s, sh) eq m)
+      assert(!m.isRemoved)
+      eventually("slab returned")(budget.usedBytes() == 0L)
+      s.store.removeShuffle(App, sh)
     }
   }
 

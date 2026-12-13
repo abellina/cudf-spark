@@ -62,6 +62,11 @@ final class MapOutput {
     /** Executor that produced this map. Its registered dirs hold the .cdata files. */
     private final String execId;
 
+    /** Spark task attempt id (taskAttemptId) of the attempt whose batches this holds. Under
+     *  spark.shuffle.useOldFetchProtocol=true the mapId is the partition id, the same for every
+     *  attempt, so the store replaces this map output when a newer attempt sends a batch. */
+    private final long attemptId;
+
     private final int numPartitions;
 
     // ---- Services ----
@@ -103,26 +108,32 @@ final class MapOutput {
 
     /** Created by the writer's first beginBatch, so numPartitions is known. */
     MapOutput(RessFileManager fileManager, CompressedBlockCache blockCache, MapOutputId id,
-              String execId, int numPartitions) {
+              String execId, long attemptId, int numPartitions) {
         this.fileManager = fileManager;
         this.blockCache = blockCache;
         this.id = id;
         this.execId = execId;
+        this.attemptId = attemptId;
         this.numPartitions = numPartitions;
+    }
+
+    /** Task attempt id of the attempt that wrote this map output. */
+    long attemptId() {
+        return attemptId;
     }
 
     // ---- Identity ----
 
     /** {@code shuffle=S map=M}, for log lines. */
     String describe() {
-        return "shuffle=" + id.shuffleId + " map=" + id.mapId;
+        return "shuffle=" + id.shuffleId + " map=" + id.mapId + " attempt=" + attemptId;
     }
 
     /** This map's .cdata file for {@code batchIndex}, in its executor's registered dirs. Use
      *  {@link MapOutputBatch#cdataFile}. */
     File cdataFile(int batchIndex) {
         return fileManager.partFileCompressedBatch(id.appId, execId, id.shuffleId, id.mapId,
-            batchIndex);
+            attemptId, batchIndex);
     }
 
     // ---- Batches ----
@@ -176,7 +187,8 @@ final class MapOutput {
         int[] batchIdx = new int[batchKeys.size()];
         int bki = 0;
         for (Integer k : batchKeys) batchIdx[bki++] = k;
-        fileManager.unlinkCdataFiles(id.appId, execId, id.shuffleId, id.mapId, batchIdx);
+        fileManager.unlinkCdataFiles(id.appId, execId, id.shuffleId, id.mapId, attemptId,
+            batchIdx);
     }
 
     /** Tear down this state once it is out of the store's registry (removeShuffle): mark it

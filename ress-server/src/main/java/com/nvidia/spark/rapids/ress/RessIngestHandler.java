@@ -413,7 +413,7 @@ public class RessIngestHandler {
      *  once acked, the map task reports status and reducers may arrive. */
     void handleSealMap(SealMapRequest req, RpcResponseCallback callback) {
         try {
-            store.sealMap(req.appId, req.execId, req.shuffleId, req.mapId,
+            store.sealMap(req.appId, req.execId, req.shuffleId, req.mapId, req.attemptId,
                 req.numBatches, req.numPartitions);
             callback.onSuccess(new IpcCopyAck(req.shuffleId, req.mapId).encode());
         } catch (Throwable e) {
@@ -561,8 +561,8 @@ public class RessIngestHandler {
             nvtx.push("RESS:IpcCopy:beginBatch", batchTag);
             try {
                 write = store.beginBatch(req.appId, req.execId, req.shuffleId, req.mapId,
-                    req.batchIndex, req.isFinalBatch, numPartitions, req.partitionByteOffsets,
-                    req.hasRows);
+                    req.attemptId, req.batchIndex, req.isFinalBatch, numPartitions,
+                    req.partitionByteOffsets, req.hasRows);
             } finally {
                 nvtx.pop();
             }

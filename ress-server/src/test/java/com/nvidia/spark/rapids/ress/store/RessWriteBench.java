@@ -534,8 +534,8 @@ public final class RessWriteBench {
                     boolean isFinal = !settings.sealWithSealMap && b == settings.batches - 1;
                     nvtx.push("RESS:Bench:beginBatch");
                     long borrowStart = System.nanoTime();
-                    write = store.beginBatch(APP, EXEC_ID, shuffleId, MAP_ID, b, isFinal,
-                        settings.parts, offsets, null);
+                    write = store.beginBatch(APP, EXEC_ID, shuffleId, MAP_ID, MAP_ID, b,
+                        isFinal, settings.parts, offsets, null);
                     HostMemoryBuffer slab = write.slab();
                     borrowNs.addAndGet(System.nanoTime() - borrowStart);
                     nvtx.pop();
@@ -554,7 +554,7 @@ public final class RessWriteBench {
                     nvtx.pop();
                 }
                 if (settings.sealWithSealMap) {
-                    store.sealMap(APP, EXEC_ID, shuffleId, MAP_ID, settings.batches,
+                    store.sealMap(APP, EXEC_ID, shuffleId, MAP_ID, MAP_ID, settings.batches,
                         settings.parts);
                 }
 
