@@ -27,6 +27,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Logger;
 
 /**
  * Store for the map outputs that executors write to RESS. There is one per RESS service: per
@@ -47,16 +48,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Owns the registry of {@link MapOutput}s: created by {@link #beginBatch} or {@link #sealMap},
  * removed by {@link #removeShuffle} or {@link #removeApp}.
  *
- * <p>Each task attempt writes its own map output. RESS does not support
- * {@code spark.shuffle.useOldFetchProtocol=true}. With the default protocol Spark's mapId is the
- * task attempt id, so two attempts of a map never share a {@link MapOutputId} and the store never
- * chooses between attempts. Under the old protocol the mapId is the partition id and attempts
- * would collide, so the executor must not use RESS with it.
+ * <p>Each task attempt writes its own map output. With the default protocol Spark's mapId is the
+ * task attempt id, so two attempts of a map never share a {@link MapOutputId}. With
+ * {@code spark.shuffle.useOldFetchProtocol=true} the mapId is the partition id, the same for every
+ * attempt, so each {@link MapOutput} records the attempt that wrote it: a batch or SealMap from a
+ * newer attempt removes the older attempt's map output and starts a new one, and one from an older
+ * attempt is rejected. Without speculation a map is retried only after its previous attempt
+ * failed, so the newest attempt is the one whose MapStatus the driver registers.
  *
  * <p>Thread-safe. A fetch arriving before all of a map's batches commit blocks on that map's
  * output {@link CompletableFuture}.
  */
 public class RessMapOutputStore implements Closeable {
+
+    private static final Logger LOG = Logger.getLogger(RessMapOutputStore.class.getName());
 
     // ---- Registry ----
 
@@ -105,12 +110,12 @@ public class RessMapOutputStore implements Closeable {
      * aborted itself.
      */
     public MapOutputBatchWrite beginBatch(
-            String appId, String execId, int shuffleId, long mapId,
+            String appId, String execId, int shuffleId, long mapId, long attemptId,
             int batchIndex, boolean isFinalBatch,
             int numPartitions, long[] partitionOffsets, boolean[] hasRows) {
         long arrivedNs = System.nanoTime();
         validatePartitionOffsets(numPartitions, partitionOffsets);
-        MapOutput map = getOrCreate(appId, execId, shuffleId, mapId, numPartitions);
+        MapOutput map = getOrCreate(appId, execId, shuffleId, mapId, attemptId, numPartitions);
         long totalBytes = partitionOffsets[numPartitions];
 
         // A duplicate batch RPC reuses the existing batch.
@@ -130,9 +135,10 @@ public class RessMapOutputStore implements Closeable {
      * with no batches.
      */
     public void sealMap(
-            String appId, String execId, int shuffleId, long mapId,
+            String appId, String execId, int shuffleId, long mapId, long attemptId,
             int numBatches, int numPartitions) {
-        getOrCreate(appId, execId, shuffleId, mapId, numPartitions).markFinal(numBatches);
+        getOrCreate(appId, execId, shuffleId, mapId, attemptId, numPartitions)
+            .markFinal(numBatches);
     }
 
     private static void validatePartitionOffsets(int numPartitions, long[] partitionOffsets) {
@@ -165,18 +171,43 @@ public class RessMapOutputStore implements Closeable {
         return mapOutputs.get(key(appId, shuffleId, mapId));
     }
 
-    /** The map output, created on its first message (a batch or SealMap). */
+    /** The map output of {@code attemptId}, created on its first message (a batch or SealMap).
+     *  A registered map output of an older attempt is removed first: its batches were sized and
+     *  split for that attempt's data, and must not receive this attempt's. A message from an
+     *  attempt older than the registered one is rejected.
+     *  @throws IllegalStateException for a message from an older attempt */
     private MapOutput getOrCreate(
-            String appId, String execId, int shuffleId, long mapId, int numPartitions) {
-        AtomicBoolean created = new AtomicBoolean(false);
-        MapOutput map = mapOutputs.computeIfAbsent(key(appId, shuffleId, mapId), id -> {
-            created.set(true);
-            return new MapOutput(fileManager, blockCache, id, execId, numPartitions);
-        });
-        if (created.get()) {
-            map.lifeCreated();
+            String appId, String execId, int shuffleId, long mapId, long attemptId,
+            int numPartitions) {
+        MapOutputId key = key(appId, shuffleId, mapId);
+        while (true) {
+            AtomicBoolean created = new AtomicBoolean(false);
+            MapOutput map = mapOutputs.computeIfAbsent(key, id -> {
+                created.set(true);
+                return new MapOutput(fileManager, blockCache, id, execId, attemptId,
+                    numPartitions);
+            });
+            if (created.get()) {
+                map.lifeCreated();
+            }
+            long registered = map.attemptId();
+            if (registered == attemptId) {
+                return map;
+            }
+            if (attemptId < registered) {
+                throw new IllegalStateException(String.format(
+                    "[RESS] map output of a newer attempt is registered: %s, rejected message "
+                        + "from attempt=%d exec=%s", map.describe(), attemptId, execId));
+            }
+            if (mapOutputs.remove(key, map)) {
+                LOG.warning(String.format(
+                    "[RESS] attempt=%d exec=%s replaces the map output of the older attempt: %s",
+                    attemptId, execId, map.describe()));
+                map.cleanup(new IllegalStateException(
+                    "[RESS] map output replaced by attempt " + attemptId + ": " + map.describe()));
+                afterRemoval(1);
+            }
         }
-        return map;
     }
 
     // ---- Removal ----

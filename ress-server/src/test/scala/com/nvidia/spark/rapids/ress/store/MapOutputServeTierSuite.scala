@@ -44,7 +44,7 @@ class MapOutputServeTierSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   /** A map with one batch holding one 8-byte partition, its raw slab published. */
   private def oneBlockMap(): (MapOutput, MapOutputBatch, HostMemoryBuffer) = {
-    val map = new MapOutput(null, null, new MapOutputId("app", 214, 29705L), "exec", 1)
+    val map = new MapOutput(null, null, new MapOutputId("app", 214, 29705L), "exec", 1L, 1)
     val batch = map.addBatch(0, Array(0L, 8L), null)
     val slab = HostMemoryBuffer.allocate(8)
     batch.rawSlab = slab
@@ -123,7 +123,7 @@ class MapOutputServeTierSuite extends AnyFunSuite with BeforeAndAfterEach {
   }
 
   test("a range waiter completes when the last block of the range is published") {
-    val map = new MapOutput(null, null, new MapOutputId("app", 214, 29706L), "exec", 2)
+    val map = new MapOutput(null, null, new MapOutputId("app", 214, 29706L), "exec", 1L, 2)
     val batch = map.addBatch(0, Array(0L, 8L, 16L), null)
     map.recordNumBatches(1)
     val waiter = map.registerRangeWaiter(0, 2)
@@ -140,7 +140,7 @@ class MapOutputServeTierSuite extends AnyFunSuite with BeforeAndAfterEach {
   }
 
   test("tear-down fails a pending range waiter") {
-    val map = new MapOutput(null, null, new MapOutputId("app", 214, 29707L), "exec", 1)
+    val map = new MapOutput(null, null, new MapOutputId("app", 214, 29707L), "exec", 1L, 1)
     map.addBatch(0, Array(0L, 8L), null)
     map.recordNumBatches(1)
     val waiter = map.registerRangeWaiter(0, 1)
