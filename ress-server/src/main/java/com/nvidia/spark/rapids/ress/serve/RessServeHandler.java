@@ -172,6 +172,30 @@ public class RessServeHandler {
             new RoaringBitmap[0], new int[0], new long[0]).toByteBuffer());
     }
 
+    /**
+     * Planned wire bytes of map {@code m}'s requested ranges, for packing maps into one chunk.
+     * Throws if the map's state does not exist (see plannedRangeWireBytes). An upper bound while
+     * any block is still
+     * uncompressed (MapOutput.plannedBlockWireBytes), so a group sized from it stays under the
+     * frame limit whichever tier each block is served from. Without batch fetch a map lists
+     * several reduce ids and the group serves all of them, so all of them are counted.
+     */
+    private long groupMapEstimate(FetchShuffleBlocks req, int m) {
+        int[] rr = req.reduceIds[m];
+        if (rr == null || rr.length == 0) return 0L;
+        long mapId = req.mapIds[m];
+        if (req.batchFetchEnabled) {
+            int rs = rr[0];
+            int re = rr.length > 1 ? rr[1] : rs + 1;
+            return serve.plannedRangeWireBytes(req.appId, req.shuffleId, mapId, rs, re);
+        }
+        long total = 0L;
+        for (int r : rr) {
+            total += serve.plannedRangeWireBytes(req.appId, req.shuffleId, mapId, r, r + 1);
+        }
+        return total;
+    }
+
     public void handleFetchShuffleBlocks(
             FetchShuffleBlocks req, TransportClient client, RpcResponseCallback callback) {
         long arrivedNs = System.nanoTime();
@@ -254,20 +278,49 @@ public class RessServeHandler {
                     while (base < req.mapIds.length) {
                         int end = base;
                         long groupBytes = 0L;
-                        do {
-                            int[] rr = req.reduceIds[end];
-                            int rs = (rr != null && rr.length > 0) ? rr[0] : -1;
-                            int re = rs < 0 ? -1
-                                : (req.batchFetchEnabled ? (rr.length > 1 ? rr[1] : rs + 1) : rs + 1);
-                            long est = rs < 0 ? 0L
-                                : serve.rangeCompressedBytesSyncOrNeg(
-                                    req.appId, req.shuffleId, req.mapIds[end], rs, re);
-                            groupBytes += est > 0 ? est : 0L;
+                        long firstEst = 0L;
+                        while (end < req.mapIds.length && (end - base) < maxMapsPerGroup) {
+                            long est = groupMapEstimate(req, end);
+                            // A group is served as ONE chunk, i.e. one frame, and Spark's frame
+                            // decoder on the reader rejects a frame >= 2 GiB and fails every
+                            // fetch on that connection. So never add a map that would take the
+                            // group past serveMaxChunkBytes.
+                            if (end > base && groupBytes + est > serveMaxChunkBytes) {
+                                break;
+                            }
+                            if (end == base) firstEst = est;
+                            groupBytes += est;
                             end++;
-                        } while (end < req.mapIds.length
-                                 && (end - base) < maxMapsPerGroup
-                                 && (targetChunkBytes <= 0 || groupBytes < targetChunkBytes));
+                            if (targetChunkBytes > 0 && groupBytes >= targetChunkBytes) break;
+                        }
                         int gm = end - base;
+                        // A single map can itself exceed serveMaxChunkBytes. Serve it through the
+                        // block-aligned split path, as the per-map (non-group) branch below does,
+                        // instead of as one oversized aggregate chunk.
+                        if (gm == 1 && req.batchFetchEnabled && firstEst > serveMaxChunkBytes) {
+                            long mapId = req.mapIds[base];
+                            int rs = req.reduceIds[base][0];
+                            int re = req.reduceIds[base][1];
+                            List<CompletableFuture<ManagedBuffer>> parts =
+                                serve.buildSplitRangeBuffersSyncOrNull(
+                                    req.appId, req.shuffleId, mapId, rs, re, serveMaxChunkBytes);
+                            if (parts != null) {
+                                // parts holds ONE collective refcount on the map state; every
+                                // part must be served + released -> add a cf per part.
+                                LOG.info(String.format(
+                                    "[RESS_SPLIT] group serve split app=%s shuffle=%d map=%d reduce=[%d,%d) estBytes=%d parts=%d maxChunk=%d",
+                                    req.appId, req.shuffleId, mapId, rs, re, firstEst,
+                                    parts.size(), serveMaxChunkBytes));
+                                for (CompletableFuture<ManagedBuffer> part : parts) {
+                                    chunkMapIdsL.add(mapId);
+                                    chunkStartsL.add(rs);
+                                    chunkEndsL.add(re);
+                                    cfsL.add(part);
+                                }
+                                base = end;
+                                continue;
+                            }
+                        }
                         long[] gMapIds = new long[gm];
                         int[][] gReduceIds = new int[gm][];
                         for (int j = 0; j < gm; j++) {
@@ -297,7 +350,7 @@ public class RessServeHandler {
                             int endReduceId   = req.reduceIds[m][1];
                             long mapId = req.mapIds[m];
                             boolean split = false;
-                            long est = serve.rangeCompressedBytesSyncOrNeg(
+                            long est = serve.plannedRangeWireBytes(
                                 req.appId, req.shuffleId, mapId,
                                 startReduceId, endReduceId);
                             if (handoffReader && est > serveMaxChunkBytes) {
@@ -342,7 +395,7 @@ public class RessServeHandler {
                                 // many batch blocks). Split into block-aligned <= serveMaxChunkBytes
                                 // chunks for the LOCAL serve; numChunks grows and the client adapts.
                                 boolean nbSplit = false;
-                                long est = serve.rangeCompressedBytesSyncOrNeg(
+                                long est = serve.plannedRangeWireBytes(
                                     req.appId, req.shuffleId, mapId, reduceId, reduceId + 1);
                                 if (handoffReader && est > serveMaxChunkBytes) {
                                     List<CompletableFuture<ManagedBuffer>> parts =

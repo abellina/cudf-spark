@@ -123,18 +123,23 @@ public final class RessMapOutputServe {
         return (int) Math.max(FLOOR_MIB, conf.serveSplitMaxPinnedMiB((int) defaultBudgetMib));
     }
     /**
-     * Synchronous, pure-metadata on-wire size for {@code [start, end)} of one map, if the
-     * bypass map state currently exists. Returns -1 if the state is not present yet (the
-     * serve caller then falls back to the single lazy async fetch). No I/O, no retains.
+     * Synchronous, pure-metadata on-wire size for {@code [start, end)} of one map, used to plan
+     * chunk boundaries: exact for compressed blocks, an upper bound for blocks still
+     * uncompressed (see MapOutput.plannedBlockWireBytes). No I/O, no retains.
      *
-     * <p>TODO(revisit): the {@code -1} "not available" sentinel -- and the sibling
-     * {@code *SyncOrNull} methods that return {@code null} for the same reason -- is an awkward
-     * convention. Revisit replacing the sentinel with a clearer result type / optional.
+     * <p>Throws if the map state does not exist. The state is created before the executor is
+     * acked and reducers are scheduled only after that ack (see addAggregateRange), so a
+     * missing state is a stale or torn-down map. Its size is unknown, and serving it anyway
+     * cannot be planned under the 2 GiB frame limit, so the fetch fails here instead.
      */
-    public long rangeCompressedBytesSyncOrNeg(
+    public long plannedRangeWireBytes(
             String appId, int shuffleId, long mapId, int start, int end) {
         MapOutput state = store.lookup(appId, shuffleId, mapId);
-        if (state == null) return -1L;
+        if (state == null) {
+            throw new IllegalStateException(
+                "[RESS] no map output state for shuffle=" + shuffleId + " map=" + mapId
+                    + " reduce=[" + start + "," + end + ")");
+        }
         return state.rangeCompressedBytes(start, end);
     }
 

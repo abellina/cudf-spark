@@ -147,4 +147,22 @@ class MapOutputServeTierSuite extends AnyFunSuite with BeforeAndAfterEach {
     map.failAllRangeWaiters(new IllegalStateException("removed"))
     assert(waiter.isCompletedExceptionally)
   }
+
+  test("an uncompressed block is sized at the codec bound, a compressed one at its length") {
+    // The serve plans chunk boundaries before the blocks are built. A block still in the raw
+    // slab may be served raw or, if compression lands first, compressed; and compression can
+    // make a block larger than its raw size. Either way it must not be counted as 0 bytes.
+    val (map, batch, slab) = oneBlockMap()
+    val bound = MapOutput.uncompressedBlockBound(8L)
+    assert(bound >= 8L, "the bound must cover serving the raw bytes")
+    assert(map.rangeCompressedBytes(0, 1) >= bound)
+    val plan = new JArrayList[RessMapOutputServe.SplitBlockRef]()
+    map.appendBlockPlan(0, 1, plan)
+    assert(plan.size == 1 && plan.get(0).wireBytes >= bound)
+
+    compressDone(batch, slab)
+    assert(map.rangeCompressedBytes(0, 1) == 8L, "a compressed block counts its exact length")
+    // The slot holds the only reference to the compressed block.
+    batch.takeBlock(0).close()
+  }
 }
