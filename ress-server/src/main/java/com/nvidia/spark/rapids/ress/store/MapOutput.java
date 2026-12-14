@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids.ress.store;
 
 import com.nvidia.spark.rapids.ress.RessConf;
 import com.nvidia.spark.rapids.ress.RessShuffleService;
+import com.nvidia.spark.rapids.ress.codec.RessCodec;
 import com.nvidia.spark.rapids.ress.codec.RessCompressor;
 import com.nvidia.spark.rapids.ress.memory.HostMemoryByteBuf;
 import com.nvidia.spark.rapids.ress.memory.MultiTierManagedBuffer;
@@ -374,6 +375,8 @@ final class MapOutput {
          *  every served block carries the 17-byte header. */
         static final boolean HEADERS;
         static final byte ALGO;
+        /** The configured codec, used only for its worst-case output size. Null without a conf. */
+        static final RessCodec CODEC;
 
         static {
 
@@ -381,7 +384,38 @@ final class MapOutput {
             RessConf c = RessShuffleService.confOrNull();
             HEADERS = c != null && !c.readerDefaultApi();
             ALGO = c == null ? RessCompressor.ALGO_NONE : RessCompressor.algoOf(c.compressAlgo());
+            CODEC = c == null ? null : RessCodec.fromConf(c);
         }
+    }
+
+    /**
+     * Upper bound on the bytes an uncompressed block of {@code rawLen} bytes can take on the wire.
+     *
+     * <p>Chunk sizes are planned when the fetch request arrives, but each block's bytes are chosen
+     * later, when the chunk is built: the raw slab if the block is still uncompressed then
+     * ({@link #appendHandoffBlock} serves it with ALGO_NONE at {@code rawLen} bytes), or the
+     * compressed block if compression finished in between. Compression is not guaranteed to
+     * shrink a block -- the codec bound ({@link RessCodec#maxCompressedLength}) is larger than
+     * {@code rawLen}, and the compressed block is published whatever its size -- so neither
+     * {@code 0} nor {@code rawLen} is a safe size for an uncompressed block. Undercounting here
+     * let the serve pack many uncompressed maps into one chunk past the 2 GiB frame limit.
+     */
+    static long uncompressedBlockBound(long rawLen) {
+        RessCodec codec = HandoffAlgo.CODEC;
+        // A block over 2 GiB cannot go through the int-sized codec API, so it is never compressed.
+        if (codec == null || rawLen > Integer.MAX_VALUE) return rawLen;
+        return Math.max(rawLen, codec.maxCompressedLength((int) rawLen));
+    }
+
+    /**
+     * Wire bytes of block (p, b) for chunk planning: the exact compressed length once the block
+     * is compressed (that length is what any tier serves from then on), otherwise
+     * {@link #uncompressedBlockBound}. Plus the per-block header.
+     */
+    private static long plannedBlockWireBytes(MapOutputBatch b, int p, long h) {
+        int compLen = b.compressedLen(p);
+        if (compLen > 0) return h + compLen;
+        return h + uncompressedBlockBound(b.rawLength(p));
     }
 
     /**
@@ -630,14 +664,17 @@ final class MapOutput {
         for (int p = startReduceId; p < endReduceId; p++) {
             for (MapOutputBatch b : batches.values()) {
                 if (b.rawLength(p) <= 0) continue;
+                // Not h + compressedLen(p): that is 0 for a block still uncompressed, which
+                // under-sizes the split parts. See plannedBlockWireBytes.
                 out.add(new RessMapOutputServe.SplitBlockRef(
-                    this, p, b.batchIndex(), h + b.compressedLen(p)));
+                    this, p, b.batchIndex(), plannedBlockWireBytes(b, p, h)));
             }
         }
     }
 
     /** Metadata-only wire size of [start, end), to decide whether a reply would exceed the frame
-     *  limit and must be split. */
+     *  limit and must be split, and how many maps fit in one chunk. An upper bound while any
+     *  block is still uncompressed (see plannedBlockWireBytes); exact once all are compressed. */
     long rangeCompressedBytes(int startReduceId, int endReduceId) {
         long h = wireHeaderBytes();
         long total = 0L;
@@ -645,7 +682,7 @@ final class MapOutput {
         for (MapOutputBatch b : batches.values()) {
             for (int p = startReduceId; p < endReduceId; p++) {
                 if (b.rawLength(p) <= 0) continue;
-                total += h + b.compressedLen(p);
+                total += plannedBlockWireBytes(b, p, h);
                 any = true;
             }
         }
