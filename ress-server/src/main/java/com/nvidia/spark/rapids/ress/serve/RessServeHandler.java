@@ -321,6 +321,42 @@ public class RessServeHandler {
                                 continue;
                             }
                         }
+                        // Without batch fetch the map lists reduce ids, each served as its own
+                        // range. A Spark read of one partition is never a batch fetch, so a skewed
+                        // partition reaches here as one map with one reduce id. Serve each reduce
+                        // id as its own chunk, splitting one that exceeds serveMaxChunkBytes.
+                        if (gm == 1 && !req.batchFetchEnabled && firstEst > serveMaxChunkBytes) {
+                            long mapId = req.mapIds[base];
+                            for (int r : req.reduceIds[base]) {
+                                long est = serve.plannedRangeWireBytes(
+                                    req.appId, req.shuffleId, mapId, r, r + 1);
+                                List<CompletableFuture<ManagedBuffer>> parts = est > serveMaxChunkBytes
+                                    ? serve.buildSplitRangeBuffersSyncOrNull(
+                                        req.appId, req.shuffleId, mapId, r, r + 1, serveMaxChunkBytes)
+                                    : null;
+                                if (parts != null) {
+                                    LOG.info(String.format(
+                                        "[RESS_SPLIT] group serve split app=%s shuffle=%d map=%d reduce=[%d,%d) estBytes=%d parts=%d maxChunk=%d",
+                                        req.appId, req.shuffleId, mapId, r, r + 1, est,
+                                        parts.size(), serveMaxChunkBytes));
+                                    for (CompletableFuture<ManagedBuffer> part : parts) {
+                                        chunkMapIdsL.add(mapId);
+                                        chunkStartsL.add(r);
+                                        chunkEndsL.add(r + 1);
+                                        cfsL.add(part);
+                                    }
+                                } else {
+                                    cfsL.add(serve.getAggregateBlockDataAsync(
+                                        req.appId, req.shuffleId, new long[] {mapId},
+                                        new int[][] {{r}}, false, serveExecutor));
+                                    chunkMapIdsL.add(mapId);
+                                    chunkStartsL.add(r);
+                                    chunkEndsL.add(r + 1);
+                                }
+                            }
+                            base = end;
+                            continue;
+                        }
                         long[] gMapIds = new long[gm];
                         int[][] gReduceIds = new int[gm][];
                         for (int j = 0; j < gm; j++) {
