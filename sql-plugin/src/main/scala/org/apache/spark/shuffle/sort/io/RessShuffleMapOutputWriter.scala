@@ -47,11 +47,11 @@ class RessShuffleMapOutputWriter(
                                   components: RessShuffleExecutorComponents)
     extends ShuffleMapOutputWriter with Logging {
 
-  // Async IPC: each data batch is pushed non-blocking; its device buffer is RETAINED
-  // (incRefCount) and held here until the server acks the D2H, then the ack callback close()s it.
-  // Lets the write loop move on to the next batch/task while the server ingests this one. The
-  // upstream partitioner still close()s the carrier on the next pull -> the retained ref keeps the
-  // buffer alive until BOTH that close and the ack-callback close run (refcount -> 0).
+  // IPC: each data batch's device buffer is RETAINED (incRefCount) and held here until the server
+  // acks the D2H, then the ack callback close()s it. commitViaIpc waits for that ack before it
+  // returns, so a task holds at most one un-acked batch. The upstream partitioner still close()s the
+  // carrier on the next pull -> the retained ref keeps the buffer alive until BOTH that close and
+  // the ack-callback close run (refcount -> 0).
   /** Retained source buffer -> the batchIndex it was exported for, so a buffer whose ack
    *  never arrives can be named in an IpcReleaseRequest instead of being leaked. */
   private val pendingIpcBuffers = new ConcurrentHashMap[DeviceMemoryBuffer, Integer]()
@@ -339,6 +339,13 @@ class RessShuffleMapOutputWriter(
         throw t
     }
     registerPendingAck(fut, retainBuf)
+    // Wait for this batch's ack before producing the next one. Un-acked batches are device memory
+    // the spill framework does not own; when server ingest falls behind (its host budget held by
+    // batches still compressing), a task that does not wait keeps producing and retains every
+    // batch the server has queued, until the GPU pool is full of them. The ack outcome is not
+    // handled here: the future stays in pendingAcks and awaitAndDrainPending reports a failure
+    // or a timeout at commit, as it does for every batch.
+    RessShuffleMapOutputWriter.awaitAck(fut, ressClient.durableCommitTimeoutMs)
 
     if (isFinalBatch) sentFinalIpc = true
     lastIpcBatchIndex = ipcIndex
@@ -402,6 +409,21 @@ class RessShuffleMapOutputWriter(
 }
 
 object RessShuffleMapOutputWriter {
+  /** Waits until `fut` completes or `timeoutMs` passes (no limit when `timeoutMs` <= 0), without
+   *  inspecting the outcome. */
+  def awaitAck(fut: java.util.concurrent.Future[_], timeoutMs: Long): Unit = {
+    try {
+      if (timeoutMs > 0L) {
+        fut.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+      } else {
+        fut.get()
+      }
+    } catch {
+      case _: java.util.concurrent.TimeoutException => ()
+      case _: java.util.concurrent.ExecutionException => ()
+    }
+  }
+
   /**
    * Drain every pending acknowledgement, bounded by `timeoutMs` overall, returning the FIRST error
    * or null. Extracted from awaitAndDrainPending so the bound is testable without a live

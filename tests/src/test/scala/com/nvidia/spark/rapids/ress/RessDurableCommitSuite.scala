@@ -149,4 +149,38 @@ class RessDurableCommitSuite extends AnyFunSuite {
         "reproduces the defect the bound was added to fix")
     t.interrupt()
   }
+
+  test("awaitAck returns only after the ack completes") {
+    val f = neverCompletes()
+    val ackAfterMs = 300L
+    val completer = new Thread(() => { Thread.sleep(ackAfterMs); f.complete(null) },
+      "await-ack-completer")
+    completer.setDaemon(true)
+    val startNs = System.nanoTime()
+    completer.start()
+    withinDeadline(30000, "await-ack-completes") {
+      RessShuffleMapOutputWriter.awaitAck(f, 20000L)
+    }
+    val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+    assert(f.isDone, "awaitAck returned before the ack completed")
+    assert(waitedMs >= ackAfterMs - 50, s"awaitAck returned after ${waitedMs}ms, before the ack")
+  }
+
+  test("awaitAck returns at the deadline when no ack arrives, leaving the ack pending") {
+    val f = neverCompletes()
+    withinDeadline(30000, "await-ack-deadline") {
+      RessShuffleMapOutputWriter.awaitAck(f, 300L)
+    }
+    assert(!f.isDone, "the timed-out ack must stay pending for the commit barrier to report")
+  }
+
+  test("awaitAck does not throw on a failed ack; the commit barrier reports it") {
+    val f = neverCompletes()
+    f.completeExceptionally(new java.io.IOException("ingest failed"))
+    withinDeadline(30000, "await-ack-failed") {
+      RessShuffleMapOutputWriter.awaitAck(f, 300L)
+    }
+    val err = RessShuffleMapOutputWriter.drainAcksWithDeadline(queueOf(f), 500L, 1, 2L)
+    assert(err != null, "the barrier must still surface the failed ack")
+  }
 }
