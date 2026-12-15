@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.ress.handoff;
 import com.nvidia.spark.rapids.ress.RessShuffleService;
 import com.nvidia.spark.rapids.ress.codec.RessCompressor;
 import com.nvidia.spark.rapids.ress.codec.RessLz4Codec;
+import com.nvidia.spark.rapids.ress.memory.MmapUnmapper;
 import com.nvidia.spark.rapids.ress.metrics.RessGauges;
 import com.nvidia.spark.rapids.ress.rpc.*;
 import ai.rapids.cudf.HostMemoryBuffer;
@@ -535,8 +536,12 @@ final class DirectWireDecoder implements ChunkDecoder {
                     release = held::release;
                 } else {
                     // DiskChunk: mmap the payload region -- ZERO-COPY view of on-disk bytes.
-                    view = hpmb.handoffChunkMmap(idx);
-                    release = NO_RELEASE;
+                    // Unmap after this block's decode (DecodeTask.release runs once, after the
+                    // task's last read of the view); otherwise each mapping lives until GC and
+                    // accumulates against vm.max_map_count.
+                    final MappedByteBuffer mapped = hpmb.handoffChunkMmap(idx);
+                    view = mapped;
+                    release = () -> MmapUnmapper.unmap(mapped);
                 }
                 idx++;   // consume this block
                 return new Blk(view, release);
