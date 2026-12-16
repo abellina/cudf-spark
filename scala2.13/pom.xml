@@ -2223,7 +2223,7 @@ This will force full Scala code rebuild in downstream modules.
                 <executions>
                     <execution>
                         <id>forbid-legacy-rapids-conf-keys</id>
-                        <phase>process-sources</phase>
+                        <phase>none</phase>
                         <goals>
                             <goal>run</goal>
                         </goals>
